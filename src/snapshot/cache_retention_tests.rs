@@ -104,7 +104,13 @@ fn root(files: &[(&str, &[u8])]) -> (AuthorizedSnapshotContext, ValidatedSnapsho
             )
         })
         .collect();
-    let page = Page::build(&entries).unwrap();
+    fixture_pages(Page::build(&entries).unwrap(), vec![])
+}
+
+fn fixture_pages(
+    page: Vec<u8>,
+    children: Vec<Vec<u8>>,
+) -> (AuthorizedSnapshotContext, ValidatedSnapshotClosure) {
     let descriptor = ServingDescriptor {
         instance_uuid: *uuid::Uuid::from_u128(1).as_bytes(),
         namespace_view_id: [7; 32],
@@ -115,7 +121,10 @@ fn root(files: &[(&str, &[u8])]) -> (AuthorizedSnapshotContext, ValidatedSnapsho
     .unwrap();
     let closure = ValidatedSnapshotClosure::from_canonical_pages(
         &descriptor,
-        BTreeMap::from([(format!("sha256:{}", hex::encode(page_id(&page))), page)]),
+        std::iter::once(page)
+            .chain(children)
+            .map(|bytes| (format!("sha256:{}", hex::encode(page_id(&bytes))), bytes))
+            .collect(),
     )
     .unwrap();
     let context = AuthorizedSnapshotContext::new(
@@ -945,4 +954,192 @@ async fn upfront_capacity_rejection_preserves_complete_and_retention_never_skips
         store.manifest().is_err(),
         "known root never grants body completeness"
     );
+}
+
+fn nested_root() -> (AuthorizedSnapshotContext, ValidatedSnapshotClosure) {
+    let child = Page::build(&[Entry::file(
+        EntryKind::Regular,
+        b"file",
+        4,
+        parse_digest(&durable::digest_of(b"live")).unwrap(),
+    )])
+    .unwrap();
+    let page = Page::build(&[Entry::dir(b"dir", page_id(&child))]).unwrap();
+    fixture_pages(page, vec![child])
+}
+
+async fn hydrate_nested(store: &DurableStore, closure: &ValidatedSnapshotClosure) {
+    let view = ViewMeta {
+        snapshot_id: closure.snapshot_id().into(),
+        namespace_view_id: closure.descriptor().namespace_view_id.clone(),
+        scope: "/code".into(),
+        lease_id: "lease-fixture".into(),
+    };
+    store
+        .hydrate_snapshot_with(&view, closure, |_| std::future::ready(Ok(b"live".to_vec())))
+        .await
+        .unwrap();
+    assert!(store.is_snapshot_complete().unwrap());
+}
+
+#[tokio::test]
+async fn owner_pack_is_private_reopens_and_survives_sibling_retirement() {
+    let temp = canonical_retention_tempdir();
+    let (context, closure) = nested_root();
+    let a = managed(&temp, &context, 201);
+    let b = managed(&temp, &context, 202);
+    for owner in [&a, &b] {
+        hydrate_nested(owner, &closure).await;
+        let retention = owner.root().join(RETENTION_DIR);
+        assert!(retention.join(PACK_FILE).is_file());
+        assert!(!retention.join("pages").exists());
+        assert!(!owner.root().join("metadata").exists());
+        let charges = fs::read(scope(owner).join(LEDGER)).unwrap();
+        owner.retain_snapshot_root(&closure).unwrap();
+        assert_eq!(fs::read(scope(owner).join(LEDGER)).unwrap(), charges);
+    }
+    drop(a);
+    let a = managed(&temp, &context, 201);
+    assert_eq!(a.snapshot_manifest().unwrap().pages(), closure.pages());
+    let path = a.root().join(RETENTION_DIR).join(PACK_FILE);
+    let other = b.root().join(RETENTION_DIR).join(PACK_FILE);
+    let mut bytes = fs::read(&path).unwrap();
+    assert_eq!(fs::read(&other).unwrap(), bytes);
+    bytes[0] ^= 1;
+    fs::write(&path, bytes).unwrap();
+    let stale = blob(&a, b"stale");
+    assert!(collect_scope(&scope(&a)).is_err());
+    assert!(stale.exists());
+    assert!(!a.is_snapshot_complete().unwrap());
+    assert!(b.is_snapshot_complete().unwrap());
+    hydrate_nested(&a, &closure).await;
+    assert_eq!(fs::read(&path).unwrap(), fs::read(&other).unwrap());
+    a.release_local_pin().unwrap();
+    a.retire_cache_use().unwrap();
+    collect_scope(&scope(&b)).unwrap();
+    assert!(!path.exists() && !stale.exists());
+    assert!(other.exists() && b.is_snapshot_complete().unwrap());
+}
+
+#[tokio::test]
+async fn owner_pack_rejects_truncation_trailing_bytes_and_missing_file_without_fallback() {
+    let temp = canonical_retention_tempdir();
+    let (context, closure) = nested_root();
+    let store = managed(&temp, &context, 203);
+    hydrate_nested(&store, &closure).await;
+    let retention = store.root().join(RETENTION_DIR);
+    let pack = retention.join(PACK_FILE);
+    let bytes = fs::read(&pack).unwrap();
+    // A rehydrated legacy owner can have perfectly valid old loose pages.
+    for dir in [store.root().join("metadata"), retention.join("pages")] {
+        for (id, page) in closure.pages() {
+            durable::write_atomic(&dir, &hex::encode(parse_digest(id).unwrap()), page).unwrap();
+        }
+    }
+    for damaged in [
+        Some(&bytes[..bytes.len() - 1]),
+        Some([bytes.as_slice(), b"x"].concat().as_slice()),
+        None,
+    ] {
+        if let Some(damaged) = damaged {
+            fs::write(&pack, damaged).unwrap();
+        } else {
+            fs::remove_file(&pack).unwrap();
+        }
+        assert!(collect_scope(&scope(&store)).is_err());
+        assert!(!store.is_snapshot_complete().unwrap());
+        hydrate_nested(&store, &closure).await;
+        assert_eq!(fs::read(&pack).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn owner_pack_sync_failure_cannot_promote_an_incomplete_root() {
+    let temp = canonical_retention_tempdir();
+    let (context, closure) = nested_root();
+    let store = managed(&temp, &context, 204);
+    let directory = store.root().join(RETENTION_DIR);
+    let fault =
+        durable::durability_tests::FaultGuard::install(&directory, "object-file-sync", false);
+    assert!(store.retain_snapshot_root(&closure).is_err());
+    drop(fault);
+    assert!(!directory.join(PACK_FILE).exists());
+    assert!(!store.cache_retention_known().unwrap());
+    assert!(!store.is_snapshot_complete().unwrap());
+    assert!(collect_scope(&scope(&store)).is_err());
+    store.retain_snapshot_root(&closure).unwrap();
+    assert!(store.cache_retention_known().unwrap());
+    assert!(!store.is_snapshot_complete().unwrap());
+    collect_scope(&scope(&store)).unwrap();
+}
+
+#[tokio::test]
+async fn owner_pack_respects_delete_limit_and_legacy_loose_records() {
+    assert_eq!(
+        PageLayout::for_owner(2, MAX_PACK_BYTES + 1, u64::MAX),
+        PageLayout::Loose
+    );
+    let temp = canonical_retention_tempdir();
+    let (context, closure) = nested_root();
+    let scope = context.scope_cache_dir(temp.path());
+    context.bind_scope_cache(&scope).unwrap();
+    let mut small = limits();
+    small.max_delete_bytes = closure.pages().values().map(Vec::len).max().unwrap() as u64;
+    configure_scope(&scope, small).unwrap();
+    let open = || {
+        DurableStore::open_workspace_context(
+            temp.path(),
+            &uuid::Uuid::from_u128(205).to_string(),
+            &context,
+        )
+        .unwrap()
+    };
+    let store = open();
+    hydrate_nested(&store, &closure).await;
+    for name in [USE_RECORD, "metadata.json"] {
+        let record = fs::read_to_string(store.root().join(name)).unwrap();
+        assert!(!record.contains("page_layout"));
+    }
+    assert!(!store.root().join(RETENTION_DIR).join(PACK_FILE).exists());
+    drop(store);
+    let reopened = open();
+    assert_eq!(
+        reopened.snapshot_manifest().unwrap().pages(),
+        closure.pages()
+    );
+    collect_scope(&scope).unwrap();
+}
+
+#[tokio::test]
+async fn owner_pack_must_still_match_when_content_finishes() {
+    let temp = canonical_retention_tempdir();
+    let (context, closure) = nested_root();
+    let store = managed(&temp, &context, 206);
+    let pack = store.root().join(RETENTION_DIR).join(PACK_FILE);
+    let view = ViewMeta {
+        snapshot_id: closure.snapshot_id().into(),
+        namespace_view_id: closure.descriptor().namespace_view_id.clone(),
+        scope: "/code".into(),
+        lease_id: "lease-fixture".into(),
+    };
+    let failure = store
+        .hydrate_snapshot_with(&view, &closure, |_| {
+            assert!(pack.is_file());
+            fs::write(&pack, b"changed during content fetch").unwrap();
+            std::future::ready(Ok(b"live".to_vec()))
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(failure.code, SnapshotErrorCode::IntegrityError);
+    assert!(!store.root().join("DURABLE_COMPLETE").exists());
+    hydrate_nested(&store, &closure).await;
+
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&pack)
+        .unwrap()
+        .set_len(MAX_PACK_BYTES as u64 + 1)
+        .unwrap();
+    assert!(!store.is_snapshot_complete().unwrap());
+    hydrate_nested(&store, &closure).await;
 }

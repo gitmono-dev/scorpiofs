@@ -17,6 +17,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use super::{
     durable::{self, DurableStore},
     frames::parse_digest,
+    page_pack::{self, PageDependency, PageLayout, MAX_PACK_BYTES, PACK_FILE},
     secure_fs,
     workspace_pins::WorkspaceBinding,
     SnapshotError, SnapshotErrorCode, ValidatedSnapshotClosure,
@@ -29,7 +30,7 @@ const ADMISSION_LOCK: &str = "cache-admission.lock";
 const OWNER_ADMISSION_LOCK: &str = "cache-owner-admission.lock";
 const INTENTS: &str = "cache-writers";
 const USE_RECORD: &str = "CACHE_USE.json";
-const RETENTION_DIR: &str = "retention";
+pub(super) const RETENTION_DIR: &str = "retention";
 const ENTRY_CHARGE: u64 = 4096;
 const CONTROL_BYTES: u64 = 16 * 1024;
 
@@ -531,12 +532,24 @@ impl HydrationBudget {
         let mut proof_bytes = 0u64;
         let mut proof_pages = 0u64;
         if let Some(closure) = closure {
-            for bytes in closure.pages().values() {
-                proof_bytes = proof_bytes
-                    .checked_add(bytes.len() as u64)
-                    .ok_or_else(|| limit("metadata reservation overflow"))?;
+            let count = closure.pages().len() as u64;
+            if store.retention_layout(closure)?.is_loose() {
+                for bytes in closure.pages().values() {
+                    proof_bytes = proof_bytes
+                        .checked_add(bytes.len() as u64)
+                        .ok_or_else(|| limit("metadata reservation overflow"))?;
+                }
+                proof_pages = count;
+            } else {
+                // The pack was already reserved and published with CACHE_USE.
+                // Charge the index and pin data, not a temp+intent per page.
+                let directories =
+                    serialized_size(closure.directories(), limits.max_inventory_bytes as u64)?;
+                proof_bytes = count
+                    .checked_mul(128)
+                    .and_then(|bytes| bytes.checked_add(directories))
+                    .ok_or_else(|| limit("packed index reservation overflow"))?;
             }
-            proof_pages = closure.pages().len() as u64;
         }
         // Journal serialization, two manifests/pin/index and their temporary
         // copies are bounded by the validated input; journal appends are chunked.
@@ -580,12 +593,16 @@ impl HydrationBudget {
         store: &DurableStore,
         scope: PathBuf,
         limits: CacheLimits,
-        binding: WorkspaceBinding,
+        record: &WorkspaceUse,
         closure: &ValidatedSnapshotClosure,
         record_bytes: usize,
     ) -> Result<Arc<Self>, SnapshotError> {
         let fence = lock(&scope, FENCE, true)?;
-        let writes = (closure.pages().len() as u64)
+        let page_writes = match record.page_layout {
+            PageLayout::OwnerPackV1 => 1,
+            PageLayout::Loose => closure.pages().len() as u64,
+        };
+        let writes = page_writes
             .checked_add(2)
             .ok_or_else(|| limit("root reservation overflow"))?;
         let bytes = closure.pages().values().try_fold(0u64, |sum, bytes| {
@@ -605,7 +622,7 @@ impl HydrationBudget {
             store,
             scope,
             fence,
-            binding,
+            record.binding.clone(),
             limits,
             charge,
             usize::try_from(entries).map_err(|_| limit("root entry reservation overflow"))?,
@@ -745,18 +762,13 @@ impl Drop for HydrationBudget {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PageDependency {
-    page_id: String,
-    size: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WorkspaceUse {
     revision: u8,
     binding: WorkspaceBinding,
     retired: bool,
     descriptor_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "PageLayout::is_loose")]
+    page_layout: PageLayout,
     pages: Vec<PageDependency>,
 }
 
@@ -815,6 +827,7 @@ impl DurableStore {
                     &WorkspaceUse {
                         retired: false,
                         descriptor_digest: None,
+                        page_layout: PageLayout::Loose,
                         pages: vec![],
                         ..record
                     },
@@ -828,10 +841,34 @@ impl DurableStore {
                     binding: binding.clone(),
                     retired: false,
                     descriptor_digest: None,
+                    page_layout: PageLayout::Loose,
                     pages: vec![],
                 },
             ),
         }
+    }
+
+    /// Consult the layout that was actually published. Changing pack limits
+    /// must never reinterpret an existing owner's dependencies.
+    pub(super) fn retention_layout(
+        &self,
+        closure: &ValidatedSnapshotClosure,
+    ) -> Result<PageLayout, SnapshotError> {
+        let Some(scope) = managed_scope(self.content_dir())? else {
+            return Ok(PageLayout::Loose);
+        };
+        let record: WorkspaceUse = read_record(
+            &self.root().join(USE_RECORD),
+            policy(&scope)?.max_record_bytes,
+        )?;
+        if record.revision != 1
+            || record.retired
+            || Some(&record.binding) != self.workspace_binding()?.as_ref()
+            || record.descriptor_digest != Some(durable::digest_of(closure.descriptor_bytes()))
+        {
+            return Err(integrity("snapshot lost its retained workspace root"));
+        }
+        Ok(record.page_layout)
     }
 
     /// Persist metadata-only retention before bodies are published. This is
@@ -904,6 +941,7 @@ impl DurableStore {
             binding,
             retired: false,
             descriptor_digest: Some(durable::digest_of(closure.descriptor_bytes())),
+            page_layout: PageLayout::for_owner(pages.len(), bytes_total, limits.max_delete_bytes),
             pages,
         };
         serialized_size(&record, limits.max_record_bytes as u64)?;
@@ -917,16 +955,23 @@ impl DurableStore {
             let descriptor_matches =
                 read_optional_bytes(&directory.join("descriptor.msd2"), limits.max_record_bytes)?
                     .is_some_and(|bytes| bytes == closure.descriptor_bytes());
-            let mut pages_match = descriptor_matches;
-            for (page_id, bytes) in closure.pages() {
-                let path = pages_dir.join(hex::encode(parse_digest(page_id)?));
-                if !read_optional_bytes(&path, mst2_codec::metapage::PAGE_MAX_BYTES)?
-                    .is_some_and(|stored| stored == *bytes)
-                {
-                    pages_match = false;
+            let pages_match = match record.page_layout {
+                PageLayout::OwnerPackV1 => page_pack::read_optional(self.root())?
+                    .is_some_and(|bytes| page_pack::matches(closure, &bytes)),
+                PageLayout::Loose => {
+                    let mut matches = true;
+                    for (page_id, bytes) in closure.pages() {
+                        let path = pages_dir.join(hex::encode(parse_digest(page_id)?));
+                        if !read_optional_bytes(&path, mst2_codec::metapage::PAGE_MAX_BYTES)?
+                            .is_some_and(|stored| stored == *bytes)
+                        {
+                            matches = false;
+                        }
+                    }
+                    matches
                 }
-            }
-            if pages_match {
+            };
+            if descriptor_matches && pages_match {
                 return Ok(());
             }
         }
@@ -936,14 +981,27 @@ impl DurableStore {
             self,
             scope.clone(),
             limits,
-            record.binding.clone(),
+            &record,
             closure,
             encoded.len(),
         )?;
-        secure_fs::create_dir_all_no_symlink(&pages_dir).map_err(io_error)?;
-        for (page_id, bytes) in closure.pages() {
-            let name = hex::encode(parse_digest(page_id)?);
-            durable::write_atomic(&pages_dir, &name, bytes)?;
+        match record.page_layout {
+            PageLayout::OwnerPackV1 => {
+                let mut bytes = Vec::with_capacity(bytes_total);
+                for page in closure.pages().values() {
+                    bytes.extend_from_slice(page);
+                }
+                // Private to this owner. Publish before the use record, through
+                // the normal intent, fsync, rename and directory-fsync path.
+                durable::write_atomic(&directory, PACK_FILE, &bytes)?;
+            }
+            PageLayout::Loose => {
+                secure_fs::create_dir_all_no_symlink(&pages_dir).map_err(io_error)?;
+                for (page_id, bytes) in closure.pages() {
+                    let name = hex::encode(parse_digest(page_id)?);
+                    durable::write_atomic(&pages_dir, &name, bytes)?;
+                }
+            }
         }
         durable::write_atomic(&directory, "descriptor.msd2", closure.descriptor_bytes())?;
         durable::write_atomic(self.root(), USE_RECORD, &encoded)
@@ -1212,29 +1270,44 @@ pub fn collect_scope(scope: &Path) -> Result<CacheCollectionReport, SnapshotErro
         if durable::digest_of(&descriptor) != descriptor_digest {
             return Err(integrity("protection descriptor digest differs"));
         }
-        let mut canonical_pages = BTreeMap::new();
-        for dependency in record.pages {
-            let digest = parse_digest(&dependency.page_id)?;
-            let bytes = budget.required(
-                &inventory,
-                &directory.join("pages").join(hex::encode(digest)),
-                mst2_codec::metapage::PAGE_MAX_BYTES,
-            )?;
-            budget.metadata = budget
-                .metadata
-                .checked_add(bytes.len())
-                .ok_or_else(|| limit("protection metadata overflow"))?;
-            if budget.metadata > limits.max_metadata_bytes {
-                return Err(limit("aggregate protection metadata exceeded"));
+        let canonical_pages = match record.page_layout {
+            PageLayout::OwnerPackV1 => {
+                let remaining = limits.max_metadata_bytes.saturating_sub(budget.metadata);
+                let bytes = budget.required(
+                    &inventory,
+                    &directory.join(PACK_FILE),
+                    remaining.min(MAX_PACK_BYTES),
+                )?;
+                budget.metadata += bytes.len();
+                page_pack::unpack(&record.pages, &bytes)?
             }
-            if bytes.len() as u64 != dependency.size
-                || canonical_pages.insert(dependency.page_id, bytes).is_some()
-            {
-                return Err(integrity(
-                    "protection page dependency differs or is repeated",
-                ));
+            PageLayout::Loose => {
+                let mut canonical_pages = BTreeMap::new();
+                for dependency in record.pages {
+                    let digest = parse_digest(&dependency.page_id)?;
+                    let bytes = budget.required(
+                        &inventory,
+                        &directory.join("pages").join(hex::encode(digest)),
+                        mst2_codec::metapage::PAGE_MAX_BYTES,
+                    )?;
+                    budget.metadata = budget
+                        .metadata
+                        .checked_add(bytes.len())
+                        .ok_or_else(|| limit("protection metadata overflow"))?;
+                    if budget.metadata > limits.max_metadata_bytes {
+                        return Err(limit("aggregate protection metadata exceeded"));
+                    }
+                    if bytes.len() as u64 != dependency.size
+                        || canonical_pages.insert(dependency.page_id, bytes).is_some()
+                    {
+                        return Err(integrity(
+                            "protection page dependency differs or is repeated",
+                        ));
+                    }
+                }
+                canonical_pages
             }
-        }
+        };
         let available = limits.max_inventory_bytes.saturating_sub(budget.allocation);
         let closure = ValidatedSnapshotClosure::from_canonical_pages_bounded(
             &descriptor,
@@ -1264,6 +1337,7 @@ pub fn collect_scope(scope: &Path) -> Result<CacheCollectionReport, SnapshotErro
             &inventory,
             &owner.root,
             &closure,
+            record.page_layout,
             has_pin,
             has_complete,
         )?;
@@ -1629,7 +1703,7 @@ fn valid_final_file(
         [sid, "owners", id, RETENTION_DIR]
             if owners.contains(&scope.join(sid).join("owners").join(id)) =>
         {
-            *name == "descriptor.msd2"
+            matches!(*name, "descriptor.msd2" | PACK_FILE)
         }
         [sid, "owners", id, RETENTION_DIR, "pages"]
             if owners.contains(&scope.join(sid).join("owners").join(id)) =>
@@ -1645,6 +1719,7 @@ fn validate_pin_metadata(
     inventory: &Inventory,
     root: &Path,
     closure: &ValidatedSnapshotClosure,
+    retention_layout: PageLayout,
     has_pin: bool,
     has_complete: bool,
 ) -> Result<(), SnapshotError> {
@@ -1678,18 +1753,31 @@ fn validate_pin_metadata(
             records.insert(name, bytes);
         }
     }
-    if durable::completion_revision(&records["pin.json"])? == 3 {
-        for (id, expected) in closure.pages() {
-            let path = root.join("metadata").join(hex::encode(parse_digest(id)?));
-            let bytes = budget.required(inventory, &path, mst2_codec::metapage::PAGE_MAX_BYTES)?;
-            if bytes != *expected {
-                return Err(integrity(
-                    "complete metadata page differs from fixed canonical graph",
-                ));
+    match durable::audit_retention_metadata(closure, &records)? {
+        None => return Ok(()),
+        Some(PageLayout::OwnerPackV1) => {
+            // The retention graph just audited this exact owner file. A loose
+            // proof cannot stand in for a missing or damaged commitment pack.
+            if retention_layout != PageLayout::OwnerPackV1 {
+                return Err(integrity("snapshot and retention page layouts differ"));
+            }
+            return Ok(());
+        }
+        Some(PageLayout::Loose) => {
+            // An older pin may still be present during a retention upgrade.
+            for (id, expected) in closure.pages() {
+                let path = root.join("metadata").join(hex::encode(parse_digest(id)?));
+                let bytes =
+                    budget.required(inventory, &path, mst2_codec::metapage::PAGE_MAX_BYTES)?;
+                if bytes != *expected {
+                    return Err(integrity(
+                        "complete metadata page differs from fixed canonical graph",
+                    ));
+                }
             }
         }
     }
-    durable::audit_retention_metadata(closure, &records)
+    Ok(())
 }
 
 struct Inventory {
@@ -1795,7 +1883,10 @@ fn read_optional_record<T: DeserializeOwned>(
         .transpose()
 }
 
-fn read_optional_bytes(path: &Path, maximum: usize) -> Result<Option<Vec<u8>>, SnapshotError> {
+pub(super) fn read_optional_bytes(
+    path: &Path,
+    maximum: usize,
+) -> Result<Option<Vec<u8>>, SnapshotError> {
     let mut file = match secure_fs::open_regular_nonblocking(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),

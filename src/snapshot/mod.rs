@@ -36,6 +36,7 @@ mod online_file;
 mod owned_range;
 mod owned_reader;
 mod owned_transport;
+mod page_pack;
 mod path_state;
 mod proven_file;
 pub mod reader;

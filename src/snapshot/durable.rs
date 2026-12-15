@@ -7,7 +7,8 @@
 //! <root>/journal.log          completed-file hints (fsync'd in bounded chunks)
 //! <root>/blobs/<hex>          file content, addressed by SHA-256
 //! <root>/descriptor.bin       canonical descriptor for a full snapshot
-//! <root>/metadata/<hex>       private canonical pages for a full snapshot
+//! <root>/metadata/<hex>       loose canonical pages for a full snapshot
+//! <root>/retention/pages.pack managed owner pages, shared by its two proofs
 //! <root>/metadata.json        full snapshot page/directory closure index
 //! <root>/DURABLE_COMPLETE     typed file-closure or full-snapshot commitment
 //! <root>/pin.json             local retention bound to the committed closure
@@ -51,6 +52,7 @@ pub use super::cas_index::LocalCasRangeMeters;
 use crate::snapshot::{
     closure::{SnapshotDirectory, ValidatedSnapshotClosure},
     online_file::CompletedOnlineManifest,
+    page_pack::{self, PageDependency, PageLayout},
     secure_fs, OfflineGrant, SnapshotError, SnapshotErrorCode, SnapshotFile, SnapshotReader,
 };
 
@@ -411,17 +413,12 @@ struct BlobDependency {
     size: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-struct PageDependency {
-    page_id: String,
-    size: u64,
-}
-
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MetadataIndex {
     verification_revision: u32,
+    #[serde(default, skip_serializing_if = "PageLayout::is_loose")]
+    page_layout: PageLayout,
     pages: Vec<PageDependency>,
     directories: Vec<SnapshotDirectory>,
 }
@@ -2230,24 +2227,32 @@ impl DurableStore {
         &self,
         closure: &ValidatedSnapshotClosure,
     ) -> Result<MetadataCommit, SnapshotError> {
+        let page_layout = self.retention_layout(closure)?;
         let mut pages = Vec::with_capacity(closure.pages().len());
         for (page_id, bytes) in closure.pages() {
-            let path = self.metadata_page_path(page_id)?;
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or_else(|| integrity_err("invalid metadata page name"))?;
-            write_atomic(&self.root.join(METADATA_DIR), name, bytes)?;
+            if page_layout.is_loose() {
+                let path = self.metadata_page_path(page_id)?;
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .ok_or_else(|| integrity_err("invalid metadata page name"))?;
+                write_atomic(&self.root.join(METADATA_DIR), name, bytes)?;
+            }
             pages.push(PageDependency {
                 page_id: page_id.clone(),
                 size: bytes.len() as u64,
             });
         }
-        sync_dir(&self.root.join(METADATA_DIR))?;
+        if page_layout.is_loose() {
+            sync_dir(&self.root.join(METADATA_DIR))?;
+        } else {
+            page_pack::verify_for_commit(&self.root, closure)?;
+        }
         durability_checkpoint(&self.root, "metadata-pages-durable")?;
         write_atomic(&self.root, DESCRIPTOR_FILE, closure.descriptor_bytes())?;
         durability_checkpoint(&self.root, "descriptor-durable")?;
         let index = MetadataIndex {
+            page_layout,
             verification_revision: SNAPSHOT_VERIFICATION_REVISION,
             pages: pages.clone(),
             directories: closure.directories().to_vec(),
@@ -2319,15 +2324,24 @@ impl DurableStore {
                 "snapshot view, pin or closure index mismatch",
             ));
         }
-        let mut pages = BTreeMap::new();
-        for dependency in &index.pages {
-            let bytes = required_dependency(&self.metadata_page_path(&dependency.page_id)?)?;
-            if bytes.len() as u64 != dependency.size
-                || pages.insert(dependency.page_id.clone(), bytes).is_some()
-            {
-                return Err(integrity_err("metadata page size or identity repeated"));
+        let pages = match index.page_layout {
+            PageLayout::Loose => {
+                let mut pages = BTreeMap::new();
+                for dependency in &index.pages {
+                    let bytes =
+                        required_dependency(&self.metadata_page_path(&dependency.page_id)?)?;
+                    if bytes.len() as u64 != dependency.size
+                        || pages.insert(dependency.page_id.clone(), bytes).is_some()
+                    {
+                        return Err(integrity_err("metadata page size or identity repeated"));
+                    }
+                }
+                pages
             }
-        }
+            PageLayout::OwnerPackV1 => {
+                page_pack::unpack(&index.pages, &page_pack::read(&self.root)?)?
+            }
+        };
         let closure = ValidatedSnapshotClosure::from_canonical_pages(&descriptor_bytes, pages)
             .map_err(|error| integrity_err(format!("metadata root graph: {}", error.message)))?;
         validate_snapshot_view(&view, &closure).map_err(|error| integrity_err(error.message))?;
@@ -3556,7 +3570,7 @@ pub(super) fn completion_revision(bytes: &[u8]) -> Result<u32, SnapshotError> {
 pub(super) fn audit_retention_metadata(
     closure: &ValidatedSnapshotClosure,
     records: &BTreeMap<&str, Vec<u8>>,
-) -> Result<(), SnapshotError> {
+) -> Result<Option<PageLayout>, SnapshotError> {
     let required = |name| {
         records
             .get(name)
@@ -3585,7 +3599,7 @@ pub(super) fn audit_retention_metadata(
         validate_manifest_policy(&manifest, revision == SNAPSHOT_VERIFICATION_REVISION)?;
     let view_digest = digest_of(view_bytes);
     let manifest_digest = digest_of(manifest_bytes);
-    let grant_digest = if revision == SNAPSHOT_VERIFICATION_REVISION {
+    let (grant_digest, layout) = if revision == SNAPSHOT_VERIFICATION_REVISION {
         let descriptor_bytes = required(DESCRIPTOR_FILE)?;
         let index_bytes = required(METADATA_INDEX_FILE)?;
         let descriptor_digest = digest_of(descriptor_bytes);
@@ -3643,7 +3657,7 @@ pub(super) fn audit_retention_metadata(
                 ));
             }
         }
-        pin.offline_grant_digest
+        (pin.offline_grant_digest, Some(index.page_layout))
     } else if revision == VERIFICATION_REVISION {
         let pin: PinRecord = decode_commit(pin_bytes, PIN_FILE)?;
         if pin.pin_id.is_empty()
@@ -3677,14 +3691,14 @@ pub(super) fn audit_retention_metadata(
                 ));
             }
         }
-        pin.offline_grant_digest
+        (pin.offline_grant_digest, None)
     } else {
         return Err(integrity_err("unsupported retention pin revision"));
     };
     if !grant_digest.is_empty() && digest_of(required(OFFLINE_GRANT_FILE)?) != grant_digest {
         return Err(integrity_err("retention offline metadata digest differs"));
     }
-    Ok(())
+    Ok(layout)
 }
 
 fn validate_snapshot_view(
