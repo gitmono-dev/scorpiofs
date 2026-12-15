@@ -1048,6 +1048,38 @@ fn mounted(path: &Path) -> bool {
 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires /dev/fuse and a configured FUSE helper"]
+async fn full_workspace_cli_reuses_shared_source_after_private_copy_up() {
+    let fixture = Arc::new(Fixture::new());
+    let (upstream, _server) = fixture_server(fixture.clone()).await;
+    let mut launcher = Launcher::start(&upstream, address());
+    let client = client();
+    launcher.ready(&client).await;
+    for _ in 0..2 {
+        let response = workspace_cli(&launcher.base, &["create", "/project", "--full"]).await;
+        assert!(response.status.success(), "{response:?} {}", launcher.log());
+        let body: Value = serde_json::from_slice(&response.stdout).unwrap();
+        let mount = PathBuf::from(body["mountpoint"].as_str().unwrap());
+        launcher.mounts.push(mount.clone());
+        assert!(mounted(&mount));
+        let id = body["workspace_id"].as_str().unwrap();
+        let status = wait_complete(&client, &launcher.base, id).await;
+        assert_eq!(status["snapshot_id"], fixture.versions[0].sid);
+        assert_eq!(fixture.blobs.load(Ordering::SeqCst), 1);
+    }
+    let first = launcher.mounts[0].join("base.txt");
+    let second = launcher.mounts[1].join("base.txt");
+    assert_ne!(first, second);
+    std::fs::write(&first, b"private edit").unwrap();
+    assert_eq!(std::fs::read(first).unwrap(), b"private edit");
+    assert_eq!(std::fs::read(second).unwrap(), CONTENT[0]);
+    assert_eq!(fixture.blobs.load(Ordering::SeqCst), 1);
+    launcher.stop().await;
+    assert!(launcher.mounts.iter().all(|mount| !mounted(mount)));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires /dev/fuse; run inside the isolated Qlean VM"]
 async fn explicit_snapshot_mounts_keep_old_handles_and_dirty_upper_on_shutdown() {
     let f = Arc::new(Fixture::new());

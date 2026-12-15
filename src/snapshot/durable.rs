@@ -13,7 +13,13 @@
 //! <root>/pin.json             local retention bound to the committed closure
 //! ```
 //!
-//! Two invariants drive the design:
+//! Managed workspaces keep private journals and pins under separate owner roots.
+//! They share a `blobs` directory within one authorization domain and scope.
+//! MST/2 names each file by SHA-256 of the payload bytes. Git object headers
+//! are outside this digest domain. New managed Unix files lose their write
+//! bits before publication. Existing objects remain subject to full checks.
+//!
+//! Hydration invariants
 //!
 //! * **Completeness is proven, never assumed.** `DURABLE_COMPLETE` is written
 //!   last, after every manifest file has been fetched, digest-checked and
@@ -508,6 +514,7 @@ pub enum CasVerificationReason {
     Resume,
     CompletionAudit,
     HydrationCommit,
+    /// Explicit materialization and rechecks of competing CAS publications.
     Materialize,
 }
 
@@ -1248,17 +1255,11 @@ impl DurableStore {
                 f.size > crate::snapshot::OBJECT_CAP
                     && source.reader().capabilities().features.chunk_reads
             }) {
-                write_reader_blob(
-                    &self.content,
-                    source,
-                    f,
-                    prefetch_chunks,
-                    _transaction.2.clone(),
-                )
-                .await
-                .map_err(|error| {
-                    tag_hydration_error(error, HydrationSubstage::LargeContentFetch)
-                })?;
+                write_reader_blob(self, source, f, prefetch_chunks, _transaction.2.clone())
+                    .await
+                    .map_err(|error| {
+                        tag_hydration_error(error, HydrationSubstage::LargeContentFetch)
+                    })?;
             } else {
                 let owner = fetch(f).await.map_err(|error| {
                     tag_hydration_error(error, HydrationSubstage::SmallObjectFetch)
@@ -1290,13 +1291,11 @@ impl DurableStore {
                         HydrationSubstage::SmallObjectFetch,
                     ));
                 }
-                write_atomic_with_budget(
-                    &self.content,
-                    &blob_name(&f.content_digest),
-                    bytes,
-                    _transaction.2.clone(),
-                )
-                .map_err(|error| tag_hydration_error(error, HydrationSubstage::SmallObjectFetch))?;
+                CasBatchWriter::new(self, _transaction.2.clone())
+                    .and_then(|writer| writer.write_one(f, bytes))
+                    .map_err(|error| {
+                        tag_hydration_error(error, HydrationSubstage::SmallObjectFetch)
+                    })?;
             }
             journal
                 .append(&FileRecord {
@@ -1498,7 +1497,7 @@ impl DurableStore {
                             && reader.capabilities().features.chunk_reads
                     }) {
                         write_reader_blob(
-                            &store.content,
+                            store,
                             HydrationRangeSource::FixedRoot(reader),
                             &f,
                             prefetch_chunks,
@@ -1528,12 +1527,7 @@ impl DurableStore {
                                 ),
                             ));
                         }
-                        write_atomic_with_budget(
-                            &store.content,
-                            &blob_name(&f.content_digest),
-                            bytes,
-                            cache_budget.clone(),
-                        )?;
+                        CasBatchWriter::new(store, cache_budget.clone())?.write_one(&f, bytes)?;
                     }
                     for file in std::iter::once(&f).chain(aliases.iter()) {
                         journal.append(&FileRecord {
@@ -1876,7 +1870,7 @@ impl DurableStore {
                     let cache_budget = _transaction.2.clone();
                     async move {
                         let bytes = fetch_batch(batch.clone()).await?;
-                        let writer = CasBatchWriter::new(&store.content, cache_budget)?;
+                        let writer = CasBatchWriter::new(store, cache_budget)?;
                         for f in &batch {
                             let content = bytes.content(&f.content_digest).ok_or_else(|| {
                                 SnapshotError::new(
@@ -1891,7 +1885,7 @@ impl DurableStore {
                             // reuse its proof. Raw callbacks still hash fully.
                             // Installed CAS bytes are audited again at commit.
                             let data = content.validate(f, &store.content)?;
-                            writer.write(&blob_name(&f.content_digest), data)?;
+                            writer.write(f, data)?;
                         }
                         writer.finish()?;
                         for f in &batch {
@@ -1924,7 +1918,7 @@ impl DurableStore {
                             .filter(|reader| reader.capabilities().features.chunk_reads)
                         {
                             write_reader_blob(
-                                &store.content,
+                                store,
                                 HydrationRangeSource::FixedRoot(reader),
                                 &f,
                                 prefetch_chunks,
@@ -1955,12 +1949,7 @@ impl DurableStore {
                                     ),
                                 ));
                             }
-                            write_atomic_with_budget(
-                                &store.content,
-                                &blob_name(&f.content_digest),
-                                bytes,
-                                cache_budget,
-                            )?;
+                            CasBatchWriter::new(store, cache_budget)?.write_one(&f, bytes)?;
                         }
                         journal.append(&FileRecord {
                             rel_path: f.rel_path.clone(),
@@ -3095,56 +3084,74 @@ fn blob_name(digest: &str) -> String {
 }
 
 struct CasBatchWriter<'a> {
-    dir: &'a Path,
+    store: &'a DurableStore,
     budget: Option<std::sync::Arc<super::cache_retention::HydrationBudget>>,
 }
 
 impl<'a> CasBatchWriter<'a> {
     fn new(
-        dir: &'a Path,
+        store: &'a DurableStore,
         budget: Option<std::sync::Arc<super::cache_retention::HydrationBudget>>,
     ) -> Result<Self, SnapshotError> {
-        create_dirs_durable(dir)?;
-        Ok(Self { dir, budget })
+        create_dirs_durable(store.content_dir())?;
+        Ok(Self { store, budget })
     }
 
-    fn write(&self, name: &str, bytes: &[u8]) -> Result<(), SnapshotError> {
+    fn write_one(self, file: &SnapshotFile, bytes: &[u8]) -> Result<(), SnapshotError> {
+        self.write(file, bytes)?;
+        self.finish()
+    }
+
+    // Every caller has already checked the fetched owner's whole digest and size.
+    fn write(&self, object: &SnapshotFile, bytes: &[u8]) -> Result<(), SnapshotError> {
+        let dir = self.store.content_dir();
+        let name = blob_name(&object.content_digest);
+        // A sibling may have finished during the HTTP request. Avoid even
+        // staging another copy in that case. A name or size alone proves nothing.
+        if fs::symlink_metadata(dir.join(&name))
+            .is_ok_and(|m| m.is_file() && m.len() == object.size)
+            && self.store.verify_blob(
+                &object.content_digest,
+                object.size,
+                CasVerificationReason::Materialize,
+            )?
+        {
+            return Ok(());
+        }
         let admission = super::cache_retention::WriteAdmission::begin_with_budget(
-            self.dir,
-            name,
+            dir,
+            &name,
             bytes.len() as u64,
             self.budget.clone(),
         )?;
-        let temporary = PendingBlob(
-            admission
-                .as_ref()
-                .map(|admission| admission.temporary_path())
-                .unwrap_or_else(|| {
-                    self.dir.join(format!(
-                        ".{name}.tmp.{}-{}",
-                        std::process::id(),
-                        uuid::Uuid::new_v4()
-                    ))
-                }),
-        );
-        let mut file = secure_fs::open_create_new(&temporary.0).map_err(io_err)?;
+        let temporary_path = admission
+            .as_ref()
+            .map(|admission| admission.temporary_path())
+            .unwrap_or_else(|| {
+                dir.join(format!(
+                    ".{name}.tmp.{}-{}",
+                    std::process::id(),
+                    uuid::Uuid::new_v4()
+                ))
+            });
+        let mut file = secure_fs::open_create_new(&temporary_path).map_err(io_err)?;
+        let temporary = PendingBlob(temporary_path);
         file.write_all(bytes).map_err(io_err)?;
-        durability_checkpoint(self.dir, "object-file-sync")?;
-        file.sync_all().map_err(io_err)?;
+        sync_blob(dir, &file, admission.is_some())?;
+        drop(file);
         #[cfg(test)]
-        durability_tests::record_cas_object_sync(&self.dir.join(name));
-        durability_checkpoint(self.dir, "object-rename")?;
-        fs::rename(&temporary.0, self.dir.join(name)).map_err(io_err)?;
-        Ok(())
+        durability_tests::record_cas_object_sync(&dir.join(&name));
+        publish_blob(self.store, object, &temporary)
     }
 
     fn finish(self) -> Result<(), SnapshotError> {
-        // Journal records may be appended only after every renamed CAS entry
+        // Journal records may be appended only after every published CAS entry
         // is durable. Interrupted batches remain untrusted resume candidates.
-        durability_checkpoint(self.dir, "object-batch-directory-sync")?;
-        sync_dir(self.dir)?;
+        let dir = self.store.content_dir();
+        durability_checkpoint(dir, "object-batch-directory-sync")?;
+        sync_dir(dir)?;
         #[cfg(test)]
-        durability_tests::record_cas_batch_sync(self.dir);
+        durability_tests::record_cas_batch_sync(dir);
         Ok(())
     }
 }
@@ -3219,7 +3226,7 @@ pub(super) fn write_atomic_with_budget(
 /// Cancellation/errors leave no journal record or completion claim. A killed
 /// process may leave an unpublished temp, as with the buffered atomic writer.
 async fn write_reader_blob(
-    dir: &Path,
+    store: &DurableStore,
     source: HydrationRangeSource<'_>,
     file: &SnapshotFile,
     prefetch_chunks: bool,
@@ -3229,14 +3236,14 @@ async fn write_reader_blob(
         .open(file)
         .await
         .map_err(|error| tag_hydration_error(error, HydrationSubstage::LargeChunkMap))?;
-    write_reader_blob_stream(dir, file, prefetch_chunks, budget, |offset, length| {
+    write_reader_blob_stream(store, file, prefetch_chunks, budget, |offset, length| {
         source.read_range_owned(offset, length)
     })
     .await
 }
 
 async fn write_reader_blob_stream<F, Fut>(
-    dir: &Path,
+    store: &DurableStore,
     file: &SnapshotFile,
     prefetch_chunks: bool,
     budget: Option<std::sync::Arc<super::cache_retention::HydrationBudget>>,
@@ -3246,6 +3253,7 @@ where
     F: FnMut(u64, u64) -> Fut,
     Fut: Future<Output = Result<Arc<super::VerifiedRange>, SnapshotError>>,
 {
+    let dir = store.content_dir();
     create_dirs_durable(dir)
         .map_err(|error| tag_hydration_error(error, HydrationSubstage::LargeCasWrite))?;
     let name = blob_name(&file.content_digest);
@@ -3296,7 +3304,7 @@ where
         // Returned owners retain their credits through their ordered write.
         // try_join drops the pending sibling on error. Actual local IO owns
         // its FD, temp and disk reservation even if its waiter is cancelled;
-        // only this enclosing task can perform the final CAS rename.
+        // only this enclosing task can perform the final CAS publication.
         for (range_offset, range_length, owner) in std::iter::once(first).chain(second) {
             if range_offset != offset || owner.len() as u64 != range_length {
                 return Err(tag_hydration_error(
@@ -3331,8 +3339,7 @@ where
     let output_directory = dir.to_path_buf();
     output = tokio::task::spawn_blocking(move || {
         output.file.flush().map_err(io_err)?;
-        durability_checkpoint(&output_directory, "object-file-sync")?;
-        output.file.sync_all().map_err(io_err)?;
+        sync_blob(&output_directory, &output.file, output._admission.is_some())?;
         Ok::<_, SnapshotError>(output)
     })
     .await
@@ -3344,10 +3351,71 @@ where
         _admission,
     } = output;
     drop(handle);
-    fs::rename(&temporary.0, dir.join(name))
-        .map_err(io_err)
+    publish_blob(store, file, &temporary)
         .map_err(|error| tag_hydration_error(error, HydrationSubstage::LargeCasWrite))?;
     sync_dir(dir).map_err(|error| tag_hydration_error(error, HydrationSubstage::LargeCasWrite))
+}
+
+// Managed v3 objects have private writer intents and immutable final names.
+// Preserve a restrictive umask and leave standalone caller-owned stores alone.
+fn sync_blob(dir: &Path, file: &File, managed: bool) -> Result<(), SnapshotError> {
+    if managed && cfg!(unix) {
+        let mut permissions = file.metadata().map_err(io_err)?.permissions();
+        permissions.set_readonly(true);
+        file.set_permissions(permissions).map_err(io_err)?;
+    }
+    durability_checkpoint(dir, "object-file-sync")?;
+    file.sync_all().map_err(io_err)
+}
+
+/// Only a closed, synced, whole-digest-verified temporary reaches this point.
+/// The owner transaction holds the scope's shared retention fence throughout.
+fn publish_blob(
+    store: &DurableStore,
+    object: &SnapshotFile,
+    temporary: &PendingBlob,
+) -> Result<(), SnapshotError> {
+    let dir = store.content_dir();
+    let path = store.blob_path(&object.content_digest)?;
+    durability_checkpoint(dir, "object-rename")?;
+    // Link within the same directory for atomic create-if-absent. Neither a
+    // racing writer nor an interrupted one can truncate the winning inode.
+    match fs::hard_link(&temporary.0, &path) {
+        Ok(()) => return fs::remove_file(&temporary.0).map_err(io_err),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(io_err(error)),
+    }
+
+    // Only the identity of a failed candidate can authorize replacement.
+    // Non-regular entries can never be valid CAS bodies. Do not follow them.
+    let identity = || {
+        let meta = fs::symlink_metadata(&path).map_err(io_err)?;
+        Ok::<_, SnapshotError>(secure_fs::RegularIdentity::from_metadata(&meta).ok())
+    };
+    let verified = || {
+        store.verify_blob(
+            &object.content_digest,
+            object.size,
+            CasVerificationReason::Materialize,
+        )
+    };
+    let candidate = identity()?;
+    if verified()? {
+        return Ok(());
+    }
+    // Only repairs take this lock. Never hold it across a body hash, a
+    // directory sync or an await. A concurrent repair must win unchanged.
+    let repairs = File::open(dir).map_err(io_err)?;
+    repairs.lock().map_err(io_err)?;
+    if identity()? == candidate {
+        return fs::rename(&temporary.0, &path).map_err(io_err);
+    }
+    drop(repairs);
+    if verified()? {
+        Ok(())
+    } else {
+        Err(integrity_err("CAS entry changed during concurrent repair"))
+    }
 }
 
 struct PendingBlob(PathBuf);

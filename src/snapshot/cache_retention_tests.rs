@@ -937,6 +937,8 @@ async fn upfront_capacity_rejection_preserves_complete_and_retention_never_skips
     let path = store.content_dir().join(hex::encode(
         parse_digest(&durable::digest_of(b"live")).unwrap(),
     ));
+    // The managed writer seals new CAS files. Simulate an external replacement.
+    fs::remove_file(&path).unwrap();
     fs::write(path, b"evil").unwrap();
     assert!(store.cache_retention_known().unwrap());
     assert!(
