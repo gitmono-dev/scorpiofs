@@ -298,21 +298,47 @@ impl WriteAdmission {
         maximum_bytes: u64,
         budget: Option<Arc<HydrationBudget>>,
     ) -> Result<Option<Self>, SnapshotError> {
+        Self::reserve(directory, final_name, maximum_bytes, budget, 1)
+    }
+
+    /// One writer publishes verified scope pages serially via one reusable
+    /// temporary name. Recovery only needs to recognize that exact temporary.
+    /// Charge all final files and bytes up front, plus the temporary and intent.
+    pub(super) fn begin_page_batch(
+        directory: &Path,
+        first: &str,
+        maximum_bytes: u64,
+        count: usize,
+    ) -> Result<Option<Self>, SnapshotError> {
+        Self::reserve(directory, first, maximum_bytes, None, count)
+    }
+
+    fn reserve(
+        directory: &Path,
+        final_name: &str,
+        maximum_bytes: u64,
+        budget: Option<Arc<HydrationBudget>>,
+        count: usize,
+    ) -> Result<Option<Self>, SnapshotError> {
         let Some(scope) = managed_scope(directory)? else {
             return Ok(None);
         };
         let fence = lock(&scope, FENCE, true)?;
         let limits = policy(&scope)?;
         validate_child(final_name)?;
+        let entries = count
+            .checked_add(2)
+            .ok_or_else(|| limit("cache entry count overflow"))?;
+        let charge = (entries as u64)
+            .checked_mul(ENTRY_CHARGE)
+            .and_then(|n| n.checked_add(CONTROL_BYTES))
+            .and_then(|n| n.checked_add(maximum_bytes))
+            .ok_or_else(|| limit("cache write reservation overflow"))?;
         if let Some(budget) = budget {
             if budget.scope != scope {
                 return Err(integrity("hydration reservation crosses managed scopes"));
             }
-            budget.consume(
-                maximum_bytes
-                    .checked_add(CONTROL_BYTES + 3 * ENTRY_CHARGE)
-                    .ok_or_else(|| limit("cache reservation overflow"))?,
-            )?;
+            budget.consume(charge)?;
             // The peak has already been durably reserved once. Unique child
             // intent names need no shared quota transaction or per-file scan.
             return Self::declared(
@@ -341,16 +367,13 @@ impl WriteAdmission {
         if charges.revision != 1 {
             return Err(integrity("unsupported cache charge ledger"));
         }
-        let charge = maximum_bytes
-            .checked_add(CONTROL_BYTES + 3 * ENTRY_CHARGE)
-            .ok_or_else(|| limit("cache write reservation overflow"))?;
         charges.bytes = charges
             .bytes
             .checked_add(charge)
             .ok_or_else(|| limit("cache charge ledger overflow"))?;
         charges.entries = charges
             .entries
-            .checked_add(3)
+            .checked_add(entries)
             .ok_or_else(|| limit("cache entry charge overflow"))?;
         let capacity = if emergency_control {
             limits.max_bytes

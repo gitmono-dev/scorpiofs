@@ -567,6 +567,107 @@ fn existing_policy_reuse_keeps_strict_validation_while_a_managed_writer_is_held(
     drop(admission);
 }
 
+fn batch_pages() -> Vec<([u8; 32], Vec<u8>)> {
+    ["a", "b", "c"]
+        .into_iter()
+        .map(|name| {
+            let (_, snapshot) = root(&[(name, name.as_bytes())]);
+            let page = snapshot.pages().values().next().unwrap().clone();
+            (page_id(&page), page)
+        })
+        .collect()
+}
+
+#[test]
+fn page_batch_reserves_every_entry_and_byte_before_publication() {
+    let temp = canonical_retention_tempdir();
+    let (context, _) = root(&[]);
+    let owner = managed(&temp, &context, 92);
+    let directory = scope(&owner);
+    let cache = ScopeCache::open(directory.clone()).unwrap();
+    let pages = batch_pages();
+    let ledger = directory.join(LEDGER);
+    let initial: Charges = read_record(&ledger, CONTROL_BYTES as usize).unwrap();
+    let bytes = pages
+        .iter()
+        .map(|(_, bytes)| bytes.len() as u64)
+        .sum::<u64>();
+    let peak = bytes + CONTROL_BYTES + 5 * ENTRY_CHARGE;
+    for exhausted in [
+        Charges {
+            revision: 1,
+            bytes: limits().max_bytes - limits().proof_headroom_bytes - peak + 1,
+            entries: initial.entries,
+        },
+        Charges {
+            revision: 1,
+            bytes: initial.bytes,
+            entries: entry_capacity(limits(), false, false) - 4,
+        },
+    ] {
+        raw_atomic(&directory, LEDGER, &exhausted).unwrap();
+        let before = fs::read(&ledger).unwrap();
+        assert_eq!(
+            cache.put_verified_pages(&pages).unwrap_err().code,
+            SnapshotErrorCode::LimitExceeded
+        );
+        assert_eq!(fs::read(&ledger).unwrap(), before);
+        assert_eq!(fs::read_dir(directory.join("pages")).unwrap().count(), 0);
+    }
+    raw_atomic(&directory, LEDGER, &initial).unwrap();
+    cache.put_verified_pages(&pages).unwrap();
+    let final_charge: Charges = read_record(&ledger, CONTROL_BYTES as usize).unwrap();
+    assert_eq!(final_charge.entries, initial.entries + 5);
+    assert_eq!(final_charge.bytes, initial.bytes + peak);
+    for (id, bytes) in pages {
+        assert_eq!(
+            cache
+                .read_page_verified(&format!("sha256:{}", hex::encode(id)))
+                .unwrap(),
+            Some(bytes)
+        );
+    }
+}
+
+#[tokio::test]
+async fn page_batch_in_flight_holds_fence_and_failed_rename_keeps_other_writer() {
+    let temp = canonical_retention_tempdir();
+    let (context, _) = root(&[]);
+    let owner = managed(&temp, &context, 93);
+    let directory = scope(&owner);
+    let cache = ScopeCache::open(directory.clone()).unwrap();
+    let pages = batch_pages();
+    let path = |index: usize| directory.join("pages").join(hex::encode(pages[index].0));
+    let mut hook = super::super::incremental::page_write_hooks::install(&path(1), true);
+    let writer = ScopeCache::open(directory.clone()).unwrap();
+    let copy = pages.clone();
+    let job = tokio::task::spawn_blocking(move || writer.put_verified_pages(&copy));
+    tokio::time::timeout(Duration::from_secs(10), hook.entered())
+        .await
+        .unwrap();
+    assert_eq!(fs::read(path(0)).unwrap(), pages[0].1);
+    assert!(!path(1).exists() && !path(2).exists());
+    assert_eq!(
+        collect_scope(&directory).unwrap_err().code,
+        SnapshotErrorCode::SnapshotNotReady
+    );
+    assert_eq!(fs::read_dir(directory.join(INTENTS)).unwrap().count(), 1);
+    cache.put_verified_pages(&pages[1..]).unwrap();
+    hook.release();
+    assert_eq!(
+        job.await.unwrap().unwrap_err().code,
+        SnapshotErrorCode::Internal
+    );
+    assert_eq!(fs::read_dir(directory.join(INTENTS)).unwrap().count(), 0);
+    assert_eq!(
+        fs::read_dir(directory.join("pages")).unwrap().count(),
+        pages.len()
+    );
+    for (i, (_, bytes)) in pages.iter().enumerate() {
+        assert_eq!(&fs::read(path(i)).unwrap(), bytes);
+    }
+}
+
 #[test]
 fn released_live_use_survives_and_retired_old_unique_objects_are_actually_collected() {
     let temp = canonical_retention_tempdir();
