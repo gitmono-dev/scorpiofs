@@ -6,6 +6,7 @@ private output parent. Use only the final JSON response. No partial tree is
 advertised on error. No edits, mounts or privilege changes are made for callers.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -15,6 +16,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 
 
 def inventory(repo, tree):
@@ -46,7 +48,7 @@ def blob_id(algorithm, data):
     return h.hexdigest()
 
 
-def checked_file(source, name, maximum):
+def checked_file(source, name, maximum, reserve=None):
     parts = name.split("/")
     if any(p in ("", ".", "..", ".git") for p in parts):
         raise ValueError("unsafe component")
@@ -64,6 +66,8 @@ def checked_file(source, name, maximum):
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > maximum:
             raise ValueError("file type or byte budget exceeded")
+        if reserve is not None:
+            reserve(st.st_size)
         data = stream.read(st.st_size + 1)
         end = os.fstat(fd)
         if len(data) != st.st_size or (st.st_mtime_ns, st.st_ctime_ns, st.st_size) != (
@@ -73,10 +77,12 @@ def checked_file(source, name, maximum):
     return st, data
 
 
-def stage(source, repo, tree, files, parent, forks=0, budget=128 << 20):
+def stage(source, repo, tree, files, parent, forks=0, budget=128 << 20, *, jobs=1):
     source, parent = Path(source).resolve(strict=True), Path(parent).resolve(strict=True)
     if parent.is_relative_to(source) or not 0 <= forks <= 64 or budget < 1:
         raise ValueError("invalid staging root, fork count or byte budget")
+    if not 1 <= jobs <= 16:
+        raise ValueError("expected 1 to 16 read jobs")
     names = sorted(set(files))
     if not names or len(names) > 16384:
         raise ValueError("expected 1 to 16384 distinct paths")
@@ -91,13 +97,23 @@ def stage(source, repo, tree, files, parent, forks=0, budget=128 << 20):
     try:
         hot = root / "hot"
         hot.mkdir()
-        stamps = []
         total = 0
-        for name in names:
+        lock = threading.Lock()
+
+        def reserve(size):
+            # Charge the opened file before reading, across all workers. A
+            # failure invalidates the entire unpublished tree.
+            nonlocal total
+            with lock:
+                if size > budget - total:
+                    raise ValueError("aggregate input byte budget exceeded")
+                total += size
+
+        def copy_one(name):
             if name not in rows:
                 raise ValueError(f"not a regular tracked input: {name!r}")
             mode, expected = rows[name]
-            st, data = checked_file(source, name, budget - total)
+            st, data = checked_file(source, name, budget, reserve)
             if bool(st.st_mode & 0o111) != bool(mode & 0o111) or blob_id(algo, data) != expected:
                 raise ValueError(f"source differs from Git: {name!r}")
             dest = hot / name
@@ -107,8 +123,14 @@ def stage(source, repo, tree, files, parent, forks=0, budget=128 << 20):
             dest.chmod(mode)
             if dest.read_bytes() != data:
                 raise ValueError("destination differs from verified source")
-            stamps.append((name, st.st_mtime_ns))
-            total += len(data)
+            return name, st.st_mtime_ns
+
+        if jobs == 1:
+            stamps = list(map(copy_one, names))
+        else:
+            # Join even on failure before removing or publishing the tree.
+            with ThreadPoolExecutor(max_workers=jobs) as pool:
+                stamps = list(pool.map(copy_one, names))
 
         def restore(view):
             for name, ns in stamps:
@@ -147,12 +169,13 @@ def main():
     p.add_argument("--parent", type=Path, required=True, help="private directory outside source")
     p.add_argument("--casfs-forks", type=int, default=0)
     p.add_argument("--max-bytes", type=int, default=128 << 20)
+    p.add_argument("--read-jobs", type=int, default=1)
     args = p.parse_args()
     if os.geteuid() == 0:
         p.error("run as the unprivileged mount owner")
     names = [os.fsdecode(s) for s in args.paths.read_bytes().split(b"\n") if s]
     result = stage(args.source, args.repo, args.tree, names, args.parent,
-                   args.casfs_forks, args.max_bytes)
+                   args.casfs_forks, args.max_bytes, jobs=args.read_jobs)
     print(json.dumps(result))
 
 

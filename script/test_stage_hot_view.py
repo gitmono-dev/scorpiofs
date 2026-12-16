@@ -90,6 +90,29 @@ class HotViewTests(unittest.TestCase):
         self.assertEqual(result["git_tree"], self.tree)
         self.assertEqual(result["logical_bytes"], self.file.stat().st_size)
 
+    def test_parallel_staging_and_aggregate_limit(self):
+        names = [f"lib/unit-{n}.rs" for n in range(20)]
+        for name in names:
+            (self.src / name).write_bytes(b"four")
+        self.git("add", ".")
+        self.tree = self.git("write-tree").decode().strip()
+        for jobs in (0, 17):
+            with self.assertRaises(ValueError):
+                self.run_stage(*names, jobs=jobs)
+        with self.assertRaisesRegex(ValueError, "aggregate"):
+            self.run_stage(*names, jobs=8, budget=79)
+        self.assertEqual(list(self.out.iterdir()), [])
+        result = self.run_stage(*names, names[-1], jobs=8, budget=80)
+        self.assertEqual((result["files"], result["logical_bytes"]), (20, 80))
+        for name in names:
+            target = Path(result["views"][0]) / name
+            self.assertEqual(target.read_bytes(), b"four")
+            self.assertEqual(target.stat().st_mtime_ns, (self.src / name).stat().st_mtime_ns)
+        (self.src / names[-1]).write_bytes(b"oops")
+        with self.assertRaisesRegex(ValueError, "differs from Git"):
+            self.run_stage(*names, jobs=8)
+        self.assertEqual(list(self.out.iterdir()), [Path(result["root"])])
+
     def test_sha256_repository(self):
         other = self.base / "other"
         subprocess.run(["git", "init", "--quiet", "--object-format=sha256", other], check=True)
