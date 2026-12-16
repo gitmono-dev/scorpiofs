@@ -59,22 +59,22 @@ pub(crate) const TTL: Duration = Duration::from_secs(60);
 
 const PAGE_LEARNING_JOBS: usize = 4;
 
-struct PageLearningAdmission {
+struct PageLearning {
+    hints: AdmittedPages,
     _job: tokio::sync::OwnedSemaphorePermit,
-    _payload: Reservation,
 }
 
-struct AdmittedPages {
-    // Field order frees every retained payload before refunding its credits,
-    // including failures before the first page write and unwinding.
+pub(super) struct AdmittedPages {
+    // Keep the payload charged through the last IO owner or in-flight reader.
+    // The blocking-job permit, in contrast, is only needed for disk IO.
     pages: BTreeMap<String, Vec<u8>>,
-    _admission: PageLearningAdmission,
+    _payload: Reservation,
 }
 
 fn admit_page_learning(
     reader: &SnapshotReader,
     pages: BTreeMap<String, Vec<u8>>,
-) -> std::result::Result<AdmittedPages, SnapshotError> {
+) -> std::result::Result<PageLearning, SnapshotError> {
     static JOBS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
     let jobs = JOBS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(PAGE_LEARNING_JOBS)));
     let limit = || {
@@ -91,12 +91,12 @@ fn admit_page_learning(
     let payload = reader
         .content_scope
         .reserve(BudgetClass::Construction, payload_bytes)?;
-    Ok(AdmittedPages {
-        pages,
-        _admission: PageLearningAdmission {
-            _job: job,
+    Ok(PageLearning {
+        hints: AdmittedPages {
+            pages,
             _payload: payload,
         },
+        _job: job,
     })
 }
 
@@ -764,6 +764,7 @@ impl Mst2Fuse {
         let mut proof_pages = BTreeMap::new();
         let mut wire_page_ids = HashSet::new();
         let mut directory_miss = None;
+        let mut shared_pages = None;
         let mut routes: VecDeque<(Vec<u8>, String)> =
             VecDeque::from([(Vec::new(), page_id.clone())]);
         let mut route_ids = HashMap::new();
@@ -796,15 +797,24 @@ impl Mst2Fuse {
                 if let Some(cache) = &self.scope_pages {
                     let mut cached = cache.read_page_verified_bounded(expected)?;
                     if cached.is_none() && item.route.is_empty() {
-                        directory_miss = super::directory_miss::DirectoryMiss::join(
-                            cache.dir(),
-                            crate::snapshot::frames::parse_digest(expected)?,
-                        )
-                        .await;
+                        (directory_miss, shared_pages) =
+                            super::directory_miss::DirectoryMiss::join(
+                                cache.dir(),
+                                crate::snapshot::frames::parse_digest(expected)?,
+                            )
+                            .await;
                         reader.ensure_lease().await?;
                         // A writer may have finished just before registration.
                         // Never use another workspace's decoded tree or lease.
                         cached = cache.read_page_verified_bounded(expected)?;
+                    }
+                    // Shared bytes take the same digest, route, canonical
+                    // partition and fixed-root checks as network responses.
+                    if cached.is_none() {
+                        cached = shared_pages
+                            .as_ref()
+                            .and_then(|hints| hints.pages.get(expected))
+                            .cloned();
                     }
                     if let Some(bytes) = cached {
                         if let Some(profile) = &self.read_profile {
@@ -888,6 +898,7 @@ impl Mst2Fuse {
             }
         }
 
+        drop(shared_pages);
         let all_entries = membership
             .verify(
                 reader,
@@ -906,8 +917,15 @@ impl Mst2Fuse {
                 .collect::<BTreeMap<_, _>>();
             if !learned.is_empty() {
                 reader.ensure_lease().await?;
-                match admit_page_learning(reader, learned) {
-                    Ok(learned) => {
+                match (admit_page_learning(reader, learned), directory_miss.take()) {
+                    // Preserve root discovery and single-mount learning.
+                    // For overlapping subdirectory lookups, hand off the
+                    // already charged hints directly instead of synchronously
+                    // writing every radix page to disk.
+                    (Ok(learned), Some(miss)) if !path.is_empty() && miss.has_waiters() => {
+                        miss.share(learned.hints);
+                    }
+                    (Ok(learned), _writer) => {
                         let scope = cache.dir().to_path_buf();
                         let store = store.clone();
                         let result = super::stage::trace_blocking(
@@ -921,8 +939,9 @@ impl Mst2Fuse {
                                 let cache = ScopeCache::open(scope)?;
                                 // Wide directories can have many radix pages. Keep
                                 // the admitted payload alive, batch only references.
-                                let mut batch = Vec::with_capacity(owned_pages.pages.len().min(64));
-                                for (id, bytes) in &owned_pages.pages {
+                                let mut batch =
+                                    Vec::with_capacity(owned_pages.hints.pages.len().min(64));
+                                for (id, bytes) in &owned_pages.hints.pages {
                                     batch.push((
                                         crate::snapshot::frames::parse_digest(id)?,
                                         bytes.as_slice(),
@@ -943,7 +962,7 @@ impl Mst2Fuse {
                             tracing::debug!(?result, "lazy metadata page learning deferred");
                         }
                     }
-                    Err(error) => {
+                    (Err(error), _) => {
                         // Never queue an uncharged large payload behind busy
                         // workers. A later cold lookup may learn these hints.
                         tracing::debug!(?error, "lazy metadata page learning skipped");
@@ -2990,6 +3009,35 @@ mod tests {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn late_directory_reader_retains_budget_until_its_last_page_owner_drops() {
+        use crate::snapshot::directory_miss::DirectoryMiss;
+        let temp = tempfile::tempdir().unwrap();
+        let budget = ContentBudget::new(Default::default());
+        let key = [9; 32];
+        let writer = DirectoryMiss::join(temp.path(), key).await.0.unwrap();
+        let hints = AdmittedPages {
+            pages: BTreeMap::from([("page".to_string(), vec![42])]),
+            _payload: budget.reserve(BudgetClass::Construction, 1).unwrap(),
+        };
+        writer.share(hints);
+        // Subscribe after publication, before the expiry task gets polled.
+        let (_, reader) = DirectoryMiss::join(temp.path(), key).await;
+        let reader = reader.unwrap();
+        assert_eq!(reader.pages["page"], [42]);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(&reader) > 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(budget.usage().construction_bytes > 0);
+        assert!(DirectoryMiss::join(temp.path(), key).await.0.is_some());
+        drop(reader);
+        assert_eq!(budget.usage().construction_bytes, 0);
+    }
 
     fn insert_page(pages: &mut BTreeMap<String, Vec<u8>>, entries: &[Entry]) -> [u8; 32] {
         let bytes = Page::build(entries).unwrap();

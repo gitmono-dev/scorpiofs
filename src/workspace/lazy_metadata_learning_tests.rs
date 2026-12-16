@@ -157,7 +157,30 @@ async fn concurrent_workspaces_share_only_verified_directory_hints() {
     assert_eq!(server.fixture.metadata_calls.load(Ordering::SeqCst), 2);
     for (_, store, controls) in &inputs {
         metadata_only(store, &server.fixture, controls);
+        assert!(!page_path(store, &server.fixture.pages["/stable"]).exists());
     }
+    // The in-flight entry expires even if its original mounts stay live.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while inputs
+            .iter()
+            .any(|(reader, _, _)| reader.content_usage().construction_bytes != 0)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let reader = server.reader().await;
+    let (store, _) = managed(&temp, 858, &reader);
+    let next = Mst2Fuse::from_reader_lazy(reader, Some(store.clone()))
+        .await
+        .unwrap();
+    assert!(nested_file(&next).await > 1);
+    assert_eq!(server.fixture.metadata_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        fs::read(page_path(&store, &server.fixture.pages["/stable"])).unwrap(),
+        server.fixture.pages["/stable"]
+    );
 }
 
 #[tokio::test]
