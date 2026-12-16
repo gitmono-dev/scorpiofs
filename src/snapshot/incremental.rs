@@ -492,7 +492,7 @@ impl ScopeCache {
     /// Keep the loose layout for lazy readers and cross-snapshot reuse.
     pub(super) fn put_verified_pages(
         &self,
-        pages: &[([u8; 32], Vec<u8>)],
+        pages: &[([u8; 32], impl AsRef<[u8]>)],
     ) -> Result<(), SnapshotError> {
         let Some((first, _)) = pages.first() else {
             return Ok(());
@@ -502,7 +502,9 @@ impl ScopeCache {
         secure_fs::create_dir_all_no_symlink(&dir).map_err(io_err)?;
         let size = pages
             .iter()
-            .try_fold(0u64, |n, (_, data)| n.checked_add(data.len() as u64))
+            .try_fold(0u64, |n, (_, data)| {
+                n.checked_add(data.as_ref().len() as u64)
+            })
             .ok_or_else(|| {
                 SnapshotError::new(SnapshotErrorCode::LimitExceeded, "page batch size overflow")
             })?;
@@ -517,7 +519,7 @@ impl ScopeCache {
         for (id, bytes) in pages {
             // Each successful rename vacates the temporary name. Never open
             // the published inode for writing, even on a concurrent cache hit.
-            publish(&dir, &hex::encode(id), bytes, &tmp)?;
+            publish(&dir, &hex::encode(id), bytes.as_ref(), &tmp)?;
         }
         Ok(())
     }

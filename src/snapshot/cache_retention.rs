@@ -265,6 +265,24 @@ struct WriterIntent {
     maximum_bytes: u64,
 }
 
+/// A scope's short ledger updates are already exclusive on disk. Queue local
+/// writers before taking that try-lock so a concurrent hint write cannot
+/// interrupt an owner halfway through registration. Never wait here for the
+/// collector or a different process. Call only under a shared lifecycle fence.
+/// The critical section contains no awaits, object IO or nested admissions.
+fn ledger_queue(scope: &Path) -> Arc<Mutex<()>> {
+    type Queues = Mutex<BTreeMap<PathBuf, Weak<Mutex<()>>>>;
+    static QUEUES: OnceLock<Queues> = OnceLock::new();
+    let mut queues = QUEUES.get_or_init(Default::default).lock().unwrap();
+    if let Some(queue) = queues.get(scope).and_then(Weak::upgrade) {
+        return queue;
+    }
+    queues.retain(|_, queue| queue.strong_count() != 0);
+    let queue = Arc::new(Mutex::new(()));
+    queues.insert(scope.to_owned(), Arc::downgrade(&queue));
+    queue
+}
+
 /// A distinct physical temporary write is charged even when another writer
 /// has the same digest. Charges stay conservative after completion/cancellation;
 /// only a fresh quiescent inventory resets them. Admission is O(1), not a cache
@@ -351,6 +369,8 @@ impl WriteAdmission {
             )
             .map(Some);
         }
+        let queue = ledger_queue(&scope);
+        let _turn = queue.lock().unwrap();
         let _admission = lock(&scope, ADMISSION_LOCK, false)?;
         let relative = directory
             .strip_prefix(&scope)
@@ -664,6 +684,8 @@ impl HydrationBudget {
         entries: usize,
         proof: bool,
     ) -> Result<Arc<Self>, SnapshotError> {
+        let queue = ledger_queue(&scope);
+        let _turn = queue.lock().unwrap();
         let _admission = lock(&scope, ADMISSION_LOCK, false)?;
         let mut charges: Charges = read_record(&scope.join(LEDGER), CONTROL_BYTES as usize)?;
         if charges.revision != 1 {
@@ -723,6 +745,8 @@ impl HydrationBudget {
         }
         // A corrupt same-sized resume hint may require an unplanned repair.
         // Keep the original charge and obtain extra capacity before temp IO.
+        let queue = ledger_queue(&self.scope);
+        let _turn = queue.lock().unwrap();
         let _admission = lock(&self.scope, ADMISSION_LOCK, false)?;
         let limits = policy(&self.scope)?;
         let mut charges: Charges = read_record(&self.scope.join(LEDGER), CONTROL_BYTES as usize)?;

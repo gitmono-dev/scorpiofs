@@ -111,12 +111,37 @@ struct Workspace {
     _capacity: OwnedSemaphorePermit,
 }
 
+/// Initial policy creation and owner registration use nonblocking filesystem
+/// locks. Queue only same-scope bindings in this service; external contention
+/// (including collection) still returns the original error.
+#[derive(Default)]
+struct ScopeBindings(StdMutex<HashMap<PathBuf, std::sync::Weak<Mutex<()>>>>);
+
+impl ScopeBindings {
+    async fn acquire(&self, scope: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+        let gate = {
+            let mut gates = self.0.lock().unwrap();
+            // Only active bindings need keys, independent of historical scopes.
+            gates.retain(|_, gate| gate.strong_count() != 0);
+            if let Some(gate) = gates.get(scope).and_then(std::sync::Weak::upgrade) {
+                gate
+            } else {
+                let gate = Arc::new(Mutex::new(()));
+                gates.insert(scope.to_owned(), Arc::downgrade(&gate));
+                gate
+            }
+        };
+        gate.lock_owned().await
+    }
+}
+
 /// Independent v3 ownership; no dictionary, Antares service or in-place
 /// refresh is constructed. Different entries have independent lifecycle locks.
 pub struct WorkspaceService {
     client: Mst2Client,
     config: WorkspaceConfig,
     entries: StdMutex<HashMap<String, Arc<Workspace>>>,
+    scope_bindings: ScopeBindings,
     workspace_capacity: Arc<Semaphore>,
     operations: Arc<Semaphore>,
     hydrations: Arc<Semaphore>,
@@ -159,6 +184,7 @@ impl WorkspaceService {
         config.workspace_root = prepare_root(&config.workspace_root)?;
         config.cache_root = prepare_root(&config.cache_root)?;
         Ok(Arc::new(Self {
+            scope_bindings: ScopeBindings::default(),
             workspace_capacity: Arc::new(Semaphore::new(config.max_workspaces)),
             operations: Arc::new(Semaphore::new(config.max_operations)),
             hydrations: Arc::new(Semaphore::new(config.max_hydrations)),
@@ -457,8 +483,11 @@ impl WorkspaceService {
         let cache_limits = self.config.cache_limits;
         let id = workspace.id.clone();
         let fixed = reader.clone();
+        let binding = self.scope_bindings.acquire(&scope).await;
         let store = Arc::new(
             trace_blocking("store_bind", move || {
+                // Keep the guard in the actual IO job if its waiter is cancelled.
+                let _binding = binding;
                 trace_sync("store_bind_work", || {
                     let mut store = DurableStore::open_for_workspace_with_cache_limits(
                         cache_root, &id, &fixed, cache_limits,
@@ -1197,5 +1226,29 @@ fn remove_if_present(path: &Path, recursive: bool) -> Result<(), WorkspaceError>
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
+mod binding_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn same_scope_bindings_queue_but_unrelated_scopes_and_cancelled_waiters_do_not_block() {
+        let bindings = ScopeBindings::default();
+        let a = Path::new("scope-a");
+        let b = Path::new("scope-b");
+        let owner = bindings.acquire(a).await;
+        {
+            let mut aborted = std::pin::pin!(bindings.acquire(a));
+            assert!(futures::poll!(&mut aborted).is_pending());
+        }
+        let mut next = std::pin::pin!(bindings.acquire(a));
+        assert!(futures::poll!(&mut next).is_pending());
+        assert!(futures::poll!(std::pin::pin!(bindings.acquire(b))).is_ready());
+        drop(owner);
+        assert!(futures::poll!(&mut next).is_ready());
+        let _next_scope = bindings.acquire(b).await;
+        assert_eq!(bindings.0.lock().unwrap().len(), 1);
     }
 }

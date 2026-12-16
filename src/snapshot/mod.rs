@@ -21,6 +21,7 @@ mod content_profile;
 pub mod coordinator;
 mod descriptor_wire;
 mod directory;
+mod directory_miss;
 pub mod durable;
 pub mod error_wire;
 mod fixed_directory_index;

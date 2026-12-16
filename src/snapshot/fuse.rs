@@ -763,6 +763,7 @@ impl Mst2Fuse {
         // and every child's actual count are proved before publishing nodes.
         let mut proof_pages = BTreeMap::new();
         let mut wire_page_ids = HashSet::new();
+        let mut directory_miss = None;
         let mut routes: VecDeque<(Vec<u8>, String)> =
             VecDeque::from([(Vec::new(), page_id.clone())]);
         let mut route_ids = HashMap::new();
@@ -793,7 +794,19 @@ impl Mst2Fuse {
             for item in items {
                 let expected = item.expected_digest.as_ref().expect("fixed page digest");
                 if let Some(cache) = &self.scope_pages {
-                    if let Some(bytes) = cache.read_page_verified_bounded(expected)? {
+                    let mut cached = cache.read_page_verified_bounded(expected)?;
+                    if cached.is_none() && item.route.is_empty() {
+                        directory_miss = super::directory_miss::DirectoryMiss::join(
+                            cache.dir(),
+                            crate::snapshot::frames::parse_digest(expected)?,
+                        )
+                        .await;
+                        reader.ensure_lease().await?;
+                        // A writer may have finished just before registration.
+                        // Never use another workspace's decoded tree or lease.
+                        cached = cache.read_page_verified_bounded(expected)?;
+                    }
+                    if let Some(bytes) = cached {
                         if let Some(profile) = &self.read_profile {
                             profile.add(Metric::MetadataLocalPages, 1);
                         }
@@ -906,9 +919,20 @@ impl Mst2Fuse {
                                 let _cache_io =
                                     super::cache_retention::io_guard(store.content_dir())?;
                                 let cache = ScopeCache::open(scope)?;
+                                // Wide directories can have many radix pages. Keep
+                                // the admitted payload alive, batch only references.
+                                let mut batch = Vec::with_capacity(owned_pages.pages.len().min(64));
                                 for (id, bytes) in &owned_pages.pages {
-                                    cache.put_page(id, bytes)?;
+                                    batch.push((
+                                        crate::snapshot::frames::parse_digest(id)?,
+                                        bytes.as_slice(),
+                                    ));
+                                    if batch.len() == 64 {
+                                        cache.put_verified_pages(&batch)?;
+                                        batch.clear();
+                                    }
                                 }
+                                cache.put_verified_pages(&batch)?;
                                 Ok::<_, SnapshotError>(())
                             },
                         )
@@ -928,6 +952,7 @@ impl Mst2Fuse {
             }
         }
 
+        drop(directory_miss);
         // Local hints retain the same live fixed-view authority as wire pages.
         reader.ensure_lease().await?;
         let mut state = self.state.lock().unwrap();

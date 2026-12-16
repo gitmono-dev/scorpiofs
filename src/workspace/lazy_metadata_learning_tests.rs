@@ -136,6 +136,56 @@ async fn nested_file(view: &Mst2Fuse) -> u64 {
 }
 
 #[tokio::test]
+async fn concurrent_workspaces_share_only_verified_directory_hints() {
+    let server = Server::new(fixture(0)).await;
+    let temp = tempfile::tempdir().unwrap();
+    let mut inputs = Vec::new();
+    for n in 0..8 {
+        let reader = server.reader().await;
+        let (owner, controls) = managed(&temp, 850 + n, &reader);
+        inputs.push((reader, owner, controls));
+    }
+    let mounts =
+        futures::future::join_all(inputs.iter().map(|(reader, store, _)| {
+            Mst2Fuse::from_reader_lazy(reader.clone(), Some(store.clone()))
+        }))
+        .await;
+    let mounts: Vec<_> = mounts.into_iter().map(|mount| mount.unwrap()).collect();
+    assert_eq!(server.fixture.metadata_calls.load(Ordering::SeqCst), 1);
+    let inodes = futures::future::join_all(mounts.iter().map(nested_file)).await;
+    assert!(inodes.into_iter().all(|inode| inode > 1));
+    assert_eq!(server.fixture.metadata_calls.load(Ordering::SeqCst), 2);
+    for (_, store, controls) in &inputs {
+        metadata_only(store, &server.fixture, controls);
+    }
+}
+
+#[tokio::test]
+async fn waiter_refetches_after_failed_shared_hint_write() {
+    let server = Server::new(fixture(0)).await;
+    let temp = tempfile::tempdir().unwrap();
+    let left = server.reader().await;
+    let right = server.reader().await;
+    let (first, _) = managed(&temp, 860, &left);
+    let (second, _) = managed(&temp, 861, &right);
+    let bytes = &server.fixture.pages["/"];
+    let path = page_path(&first, bytes);
+    let mut hook = page_write_hooks::install(&path, true);
+    let owner = tokio::spawn(async move { Mst2Fuse::from_reader_lazy(left, Some(first)).await });
+    tokio::time::timeout(Duration::from_secs(10), hook.entered())
+        .await
+        .unwrap();
+    let mut waiter = std::pin::pin!(Mst2Fuse::from_reader_lazy(right, Some(second)));
+    assert!(futures::poll!(&mut waiter).is_pending());
+    assert_eq!(server.fixture.metadata_calls.load(Ordering::SeqCst), 1);
+    hook.release();
+    owner.await.unwrap().unwrap();
+    waiter.await.unwrap();
+    assert_eq!(server.fixture.metadata_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(fs::read(path).unwrap(), *bytes);
+}
+
+#[tokio::test]
 async fn cold_lazy_learning_reuses_unchanged_subtree_across_real_http_commit_update() {
     let server = VersionServer::new(vec![fixture(0), fixture(1)]).await;
     let temp = tempfile::tempdir().unwrap();

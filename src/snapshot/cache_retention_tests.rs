@@ -579,6 +579,35 @@ fn batch_pages() -> Vec<([u8; 32], Vec<u8>)> {
 }
 
 #[test]
+fn concurrent_hint_writers_queue_locally_but_external_admission_stays_fail_fast() {
+    let temp = canonical_retention_tempdir();
+    let (context, _) = root(&[]);
+    let owner = managed(&temp, &context, 94);
+    let directory = scope(&owner);
+    let cache = ScopeCache::open(directory.clone()).unwrap();
+    let pages = batch_pages();
+    let barrier = Barrier::new(8);
+    std::thread::scope(|workers| {
+        for _ in 0..8 {
+            workers.spawn(|| {
+                barrier.wait();
+                cache.put_verified_pages(&pages).unwrap();
+            });
+        }
+    });
+    let _external = lock(&directory, ADMISSION_LOCK, false).unwrap();
+    assert_eq!(
+        cache.put_verified_pages(&pages).unwrap_err().code,
+        SnapshotErrorCode::SnapshotNotReady
+    );
+    assert_eq!(fs::read_dir(directory.join(INTENTS)).unwrap().count(), 0);
+    assert_eq!(
+        fs::read_dir(directory.join("pages")).unwrap().count(),
+        pages.len()
+    );
+}
+
+#[test]
 fn page_batch_reserves_every_entry_and_byte_before_publication() {
     let temp = canonical_retention_tempdir();
     let (context, _) = root(&[]);
