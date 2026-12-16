@@ -135,6 +135,145 @@ async fn nested_file(view: &Mst2Fuse) -> u64 {
         .ino
 }
 
+async fn lazy_object_mount(
+    temp: &tempfile::TempDir,
+    owner: u128,
+    reader: SnapshotReader,
+) -> (Mst2Fuse, u64, Arc<DurableStore>) {
+    let (store, _) = managed(temp, owner, &reader);
+    let view = Mst2Fuse::from_reader_lazy(reader, Some(store.clone()))
+        .await
+        .unwrap();
+    let inode = nested_file(&view).await;
+    (view, inode, store)
+}
+
+async fn read_needed(mount: &(Mst2Fuse, u64, Arc<DurableStore>)) -> Vec<u8> {
+    mount
+        .0
+        .read(Request::default(), mount.1, mount.1, 0, 4096)
+        .await
+        .unwrap()
+        .data
+        .to_vec()
+}
+
+#[tokio::test]
+async fn shared_objects_collapse_concurrent_and_sequential_reads_but_expire_with_mounts() {
+    let server = Server::new(fixture(0)).await;
+    let temp = tempfile::tempdir().unwrap();
+    let mut mounts = vec![];
+    let mut readers = vec![];
+    for n in 0..5 {
+        let reader = server.reader().await;
+        mounts.push(lazy_object_mount(&temp, 860 + n, reader.clone()).await);
+        readers.push(reader);
+    }
+    let before: Vec<_> = readers
+        .iter()
+        .map(|r| r.content_usage().output_bytes)
+        .collect();
+    let expected = &server.fixture.bodies["/stable/needed"];
+    let bytes = futures::future::join_all(mounts[..4].iter().map(read_needed)).await;
+    assert!(bytes.iter().all(|x| x == expected));
+    assert_eq!(read_needed(&mounts[4]).await, *expected);
+    assert_eq!(server.fixture.object_calls.load(Ordering::SeqCst), 1);
+    for (i, mount) in mounts.iter().enumerate() {
+        assert!(readers[i].content_usage().output_bytes > before[i]);
+        content_controls(&mount.2);
+    }
+    drop(mounts);
+    for reader in readers {
+        assert_eq!(reader.content_usage().output_bytes, 0);
+    }
+    let next = lazy_object_mount(&temp, 866, server.reader().await).await;
+    let _peer = lazy_object_mount(&temp, 867, server.reader().await).await;
+    assert_eq!(read_needed(&next).await, *expected);
+    assert_eq!(server.fixture.object_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn shared_objects_cancelled_owner_leaves_no_partial_result_or_blocked_shard() {
+    let server = Server::new(fixture(0)).await;
+    let temp = tempfile::tempdir().unwrap();
+    let a = lazy_object_mount(&temp, 890, server.reader().await).await;
+    let b = lazy_object_mount(&temp, 891, server.reader().await).await;
+    let c = lazy_object_mount(&temp, 892, server.reader().await).await;
+    server.fixture.hold_objects.store(true, Ordering::SeqCst);
+    let task = tokio::spawn(async move { read_needed(&a).await });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        server.fixture.objects_started.notified(),
+    )
+    .await
+    .unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    server.fixture.hold_objects.store(false, Ordering::SeqCst);
+    server.fixture.objects_release.notify_waiters();
+    let expected = &server.fixture.bodies["/stable/needed"];
+    assert_eq!(read_needed(&b).await, *expected);
+    assert_eq!(read_needed(&c).await, *expected);
+    assert_eq!(server.fixture.object_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn shared_objects_retry_wire_failures_and_do_not_hide_corrupt_local_cas() {
+    let server = Server::new(fixture(0)).await;
+    let temp = tempfile::tempdir().unwrap();
+    let a = lazy_object_mount(&temp, 870, server.reader().await).await;
+    let b = lazy_object_mount(&temp, 871, server.reader().await).await;
+    server.fixture.fail_objects.store(true, Ordering::SeqCst);
+    assert!(a
+        .0
+        .read(Request::default(), a.1, a.1, 0, 4096)
+        .await
+        .is_err());
+    server.fixture.fail_objects.store(false, Ordering::SeqCst);
+    let expected = &server.fixture.bodies["/stable/needed"];
+    assert_eq!(read_needed(&b).await, *expected);
+    let local = a.2.content_dir().join(hex::encode(hash(expected)));
+    fs::write(&local, vec![0; expected.len()]).unwrap();
+    assert!(a
+        .0
+        .read(Request::default(), a.1, a.1, 0, 4096)
+        .await
+        .is_err());
+    assert_eq!(server.fixture.object_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn shared_objects_partition_scope_roots_and_snapshot_ids_even_for_equal_bytes() {
+    let server = VersionServer::new(vec![fixture(0), fixture(1)]).await;
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let mut keep = vec![];
+    for (n, (temp, version)) in [(&first, 0), (&second, 0), (&first, 1)]
+        .into_iter()
+        .enumerate()
+    {
+        let owner = 880 + 2 * n as u128;
+        let a = lazy_object_mount(temp, owner, server.reader(version).await).await;
+        let b = lazy_object_mount(temp, owner + 1, server.reader(version).await).await;
+        let f = &server.fixture.versions[version];
+        assert_eq!(read_needed(&a).await, f.bodies["/stable/needed"]);
+        assert_eq!(read_needed(&b).await, f.bodies["/stable/needed"]);
+        keep.push((a, b));
+    }
+    assert_eq!(
+        server.fixture.versions[0]
+            .object_calls
+            .load(Ordering::SeqCst),
+        2
+    );
+    assert_eq!(
+        server.fixture.versions[1]
+            .object_calls
+            .load(Ordering::SeqCst),
+        1
+    );
+}
+
 #[tokio::test]
 async fn concurrent_workspaces_share_only_verified_directory_hints() {
     let server = Server::new(fixture(0)).await;

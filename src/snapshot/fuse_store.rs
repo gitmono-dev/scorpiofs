@@ -1,6 +1,9 @@
 //! Fixed-view, domain-local small-file owners for real v3 workspace stores.
 //! The cache shares content bytes, never membership evidence or inode identity.
 
+mod shared;
+pub(crate) use shared::SharedObjects;
+
 use std::{mem::size_of, sync::Arc};
 
 use super::{

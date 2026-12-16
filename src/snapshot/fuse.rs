@@ -40,7 +40,7 @@ use crate::{
             ContentEntry, OnlineContentEntry, OnlineFuseCache, OnlineRangeEntry, OwnedFuseCache,
             RangeEntry, ReplyAdmission, StoreRangeCache,
         },
-        fuse_store::{ContentKey, StoreContent, StoreSmallCache},
+        fuse_store::{ContentKey, SharedObjects, StoreContent, StoreSmallCache},
         online_file::OnlineSnapshotFile,
         proven_file::{ProvenDirectoryEntries, ProvenSnapshotDirectory},
         ContentBudgetLimits, FileMembershipError, MetadataProofLimits, OwnedChunkedFile,
@@ -340,6 +340,7 @@ pub struct Mst2Fuse {
     store: Option<Arc<DurableStore>>,
     /// Hints only, in the real owned workspace's authorized scope directory.
     scope_pages: Option<ScopeCache>,
+    shared_objects: Option<Arc<SharedObjects>>,
     /// Retained for all reads of one local mount; no reader or wire fallback.
     local_cas: Option<LocalCasScope>,
     state: StdMutex<State>,
@@ -651,7 +652,12 @@ impl Mst2Fuse {
                 membership: Some(root_membership),
             }),
         );
+        let shared_objects = scope_pages
+            .as_ref()
+            .filter(|_| reader.capabilities().features.objects)
+            .and_then(|scope| SharedObjects::join(scope, &reader));
         let view = Mst2Fuse {
+            shared_objects,
             read_profile: None,
             reader: Some(reader),
             store,
@@ -1136,6 +1142,7 @@ impl Mst2Fuse {
             reader,
             store,
             scope_pages: None,
+            shared_objects: None,
             local_cas: None,
             state: StdMutex::new(state),
             metadata_limits: MetadataProofLimits::default(),
@@ -1239,6 +1246,7 @@ impl Mst2Fuse {
             reader,
             store,
             scope_pages: None,
+            shared_objects: None,
             local_cas: None,
             state: StdMutex::new(state),
             metadata_limits: MetadataProofLimits::default(),
@@ -1807,12 +1815,23 @@ impl Mst2Fuse {
                 self.validate_proven(&proven, reader).await?;
                 let content = match local {
                     Some(content) => StoreContent::Cas(content),
-                    None => StoreContent::Wire(
-                        reader
-                            .read_proven_content(&proven, reader.capabilities().features.objects)
-                            .await
-                            .map_err(io_err)?,
-                    ),
+                    None => {
+                        let shared = self.shared_objects.as_ref().filter(|pool| {
+                            node.fs_kind == "regular" && Arc::strong_count(pool) > 1
+                        });
+                        let body = match shared {
+                            Some(pool) => pool.fetch(key, reader, &proven).await,
+                            None => {
+                                reader
+                                    .read_proven_content(
+                                        &proven,
+                                        reader.capabilities().features.objects,
+                                    )
+                                    .await
+                            }
+                        };
+                        StoreContent::Wire(body.map_err(io_err)?)
+                    }
                 };
                 (content, completion.admission)
             }

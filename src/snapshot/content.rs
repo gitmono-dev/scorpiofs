@@ -405,6 +405,21 @@ impl VerifiedContent {
         self.len() == 0
     }
 
+    /// Only an already verified immutable owner can create a separately
+    /// charged copy. No caller-supplied bytes or digest enter this path.
+    pub(crate) fn copy_to_budget(
+        &self,
+        budget: &ContentBudget,
+    ) -> Result<Arc<Self>, SnapshotError> {
+        let mut buffer =
+            AccountedBuffer::new(budget, BudgetClass::Output, self.len(), size_of::<Self>())?;
+        buffer.append(self.as_bytes())?;
+        Ok(Arc::new(Self {
+            buffer,
+            digest: self.digest,
+        }))
+    }
+
     pub(crate) fn publish(
         buffer: AccountedBuffer,
         expected_size: usize,
