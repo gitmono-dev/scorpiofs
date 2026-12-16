@@ -14,6 +14,12 @@ use crate::{
     workspace::cache,
 };
 
+// Learning is best effort. Unrelated tests must not occupy all four
+// process-wide IO slots while a fixture asserts that a page was persisted.
+// Limit only independent fixtures. Concurrent readers/writers within each
+// scenario still race normally, and the pressure worker has its own process.
+static LEARNING_FIXTURES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+
 fn fixture(version: u8) -> Fixture {
     let mut fixture = Fixture::new(true, false, false);
     fixture.descriptor.namespace_view_id = [0x70 + version; 32];
@@ -140,6 +146,7 @@ async fn lazy_object_mount(
     owner: u128,
     reader: SnapshotReader,
 ) -> (Mst2Fuse, u64, Arc<DurableStore>) {
+    let _fixture = LEARNING_FIXTURES.acquire().await.unwrap();
     let (store, _) = managed(temp, owner, &reader);
     let view = Mst2Fuse::from_reader_lazy(reader, Some(store.clone()))
         .await
@@ -276,6 +283,7 @@ async fn shared_objects_partition_scope_roots_and_snapshot_ids_even_for_equal_by
 
 #[tokio::test]
 async fn concurrent_workspaces_share_only_verified_directory_hints() {
+    let _fixture = LEARNING_FIXTURES.acquire().await.unwrap();
     let server = Server::new(fixture(0)).await;
     let temp = tempfile::tempdir().unwrap();
     let mut inputs = Vec::new();
@@ -324,6 +332,7 @@ async fn concurrent_workspaces_share_only_verified_directory_hints() {
 
 #[tokio::test]
 async fn waiter_refetches_after_failed_shared_hint_write() {
+    let _fixture = LEARNING_FIXTURES.acquire().await.unwrap();
     let server = Server::new(fixture(0)).await;
     let temp = tempfile::tempdir().unwrap();
     let left = server.reader().await;
@@ -349,6 +358,7 @@ async fn waiter_refetches_after_failed_shared_hint_write() {
 
 #[tokio::test]
 async fn cold_lazy_learning_reuses_unchanged_subtree_across_real_http_commit_update() {
+    let _fixture = LEARNING_FIXTURES.acquire().await.unwrap();
     let server = VersionServer::new(vec![fixture(0), fixture(1)]).await;
     let temp = tempfile::tempdir().unwrap();
     let old_reader = server.reader(0).await;
@@ -403,6 +413,7 @@ async fn cold_lazy_learning_reuses_unchanged_subtree_across_real_http_commit_upd
 
 #[tokio::test]
 async fn noncanonical_directory_proof_learns_no_wire_page_and_preserves_safe_hints() {
+    let _fixture = LEARNING_FIXTURES.acquire().await.unwrap();
     let mut fixture = fixture(0);
     let children: Vec<_> = (*b"ab")
         .into_iter()
@@ -625,6 +636,7 @@ async fn cancelled_lazy_page_learning_process_credit_worker() {
 
 #[tokio::test]
 async fn failed_learning_preserves_old_safe_pages_and_proved_view_then_retry_learns() {
+    let _fixture = LEARNING_FIXTURES.acquire().await.unwrap();
     let server = VersionServer::new(vec![fixture(0), fixture(1)]).await;
     let temp = tempfile::tempdir().unwrap();
     let reader = server.reader(0).await;
