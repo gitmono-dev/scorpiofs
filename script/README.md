@@ -54,3 +54,72 @@ The helper does not set sparse patterns or check out files. Check out the same
 revision with your normal Git commands. It operates only on the Git object
 database. The MST/2 client and its verified directory and content caches
 remain independent.
+
+## One build base per batch (Linux experiment)
+
+`build_view.py` stages a fixed set of authorized regular files with
+`stage_hot_view.py`, runs one producer, then starts N isolated views of the
+same paths. Each consumer runs the build command again so Cargo can check
+freshness. An optional driver can make repeated edits in that view. The
+state is intentionally disposable. This neither edits the source mount
+nor exports changes to the user's workspace.
+
+Run as an ordinary user with Python 3.11+, Git, util-linux, GNU du, and a
+kernel allowing unprivileged user namespaces and OverlayFS with userxattr.
+Use a trusted source, a private local parent outside it, a fixed toolchain,
+and a complete, self-contained input list. Run only trusted, foreground
+commands with no background writers. Namespace mounts and per-view paths
+prevent accidental write-through. They do not isolate hostile jobs running
+under the same host identity. If these constraints are not met, keep the
+existing per-workspace build path.
+
+For example, in a small dependency-free Rust binary project named `probe`
+with a committed lockfile, use the following from the ScorpioFS repository.
+`src` may instead point to its matching fixed ScorpioFS mount.
+
+```sh
+repo=/path/to/probe
+src="$repo"
+tmp=$(mktemp -d)
+tree=$(git -C "$repo" rev-parse 'HEAD^{tree}')
+printf '%s\n' Cargo.toml Cargo.lock src/main.rs > "$tmp/paths"
+export RUSTUP_TOOLCHAIN=$(rustup show active-toolchain | cut -d' ' -f1)
+python3 -B script/build_view.py --repo "$repo" --tree "$tree" --source "$src" \
+  --parent "$tmp" --paths "$tmp/paths" --workspaces 4 --artifact debug/probe \
+  --tool "$(rustup which rustc)" --tool "$(rustup which cargo)" \
+  -- cargo build --offline --locked
+```
+
+Add `--independent` before `--` for N fresh targets. Add
+`--after 'python3 /absolute/path/to/driver.py'` to run a driver in each
+consumer after its first successful build. It receives the zero-based
+`SCORPIO_VIEW_INDEX`, the private `CARGO_HOME` and `CARGO_TARGET_DIR`, and
+the private source tree as its working directory. Use fixed absolute tool
+paths or explicitly pin the toolchain before changing directories. Standard
+output is a single JSON result. Build and driver output goes to stderr.
+
+* Inputs are only the listed files. Provide a complete recipe, including
+  vendored dependencies when needed. The producer sees read-only sources.
+  Tool files listed with `--tool` are fingerprinted around the build.
+  This does not establish a hermetic build or validate omitted inputs.
+* Only one producer exists in this invocation. After success, the controller
+  checks the required output and records file hashes, modes, mtimes and
+  internal hard links. It rejects symlinks, special files, external hard
+  links and overlay metadata. A same-filesystem rename precedes fan-out.
+  Consumers bind the lower read-only, write to separate upper directories,
+  and drop namespace capabilities before invoking the recipe.
+* No persistent keys, leases, cross-batch cache or GC. Failed batches emit
+  no success result. A fresh run never discovers a crashed run's scratch
+  directory. A forced kill may leave scratch data. Cleanup is local to the
+  run on normal exit.
+* `stage_s` measures validated input projection. `prepare_s` includes it
+  plus tool checks and any producer. `total_s` ends after the last consumer
+  and final verification. `output_bytes` counts allocated blocks for build
+  outputs only, with hard links deduplicated. It excludes source, Cargo
+  homes, mount workdirs, peak memory and the trailing disk sample.
+* `--read-jobs` selects 1–16 readers (batch default 8, standalone hot
+  staging default 1). All readers charge a single byte budget before
+  reading. Jobs finish or cancel before cleanup or publication. No module
+  installation, daemon configuration or system-wide mount is needed.
+
+Run `python3 -B -m unittest discover -s script -p 'test_*view.py'`.
