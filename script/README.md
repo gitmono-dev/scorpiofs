@@ -31,3 +31,26 @@ cargo run --release --example fs_read_perf -- /tmp/test_<timestamp>
 
 The Python scripts need `matplotlib`, `seaborn`, and `numpy`
 (`pip install matplotlib seaborn numpy`).
+
+## Batched Git blob prefetch (optional)
+
+For a trusted local Git clone made with `--filter=blob:none --no-checkout`,
+supply exact paths before checking out a sparse selection. Run from the
+ScorpioFS repository with Python 3.9+ and a Git server that accepts object IDs.
+
+```sh
+printf '%s\n' src/main.rs src/lib.rs | python3 script/prefetch_git_blobs.py /path/to/clone --revision HEAD
+python3 script/test_prefetch_git_blobs.py
+```
+
+Use one literal repository-relative blob path per line with LF endings. Directories,
+submodules, wildcards as patterns and newline-containing names are unsupported.
+The helper resolves the revision once, includes tracked ancestor
+`.gitattributes` files and requests missing object IDs from the clone's
+`origin` in a single Git fetch. A second run reports zero requested objects
+when everything is already present. Split large selections into batches of at
+most 4,096 names and 128 KiB including ancestors and argument terminators.
+The helper does not set sparse patterns or check out files. Check out the same
+revision with your normal Git commands. It operates only on the Git object
+database. The MST/2 client and its verified directory and content caches
+remain independent.
