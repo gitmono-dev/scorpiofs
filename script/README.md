@@ -108,7 +108,7 @@ output is a single JSON result. Build and driver output goes to stderr.
   links and overlay metadata. A same-filesystem rename precedes fan-out.
   Consumers bind the lower read-only, write to separate upper directories,
   and drop namespace capabilities before invoking the recipe.
-* No persistent keys, leases, cross-batch cache or GC. Failed batches emit
+* No persistent artifact keys, leases, cross-batch cache or GC. Failed batches emit
   no success result. A fresh run never discovers a crashed run's scratch
   directory. A forced kill may leave scratch data. Cleanup is local to the
   run on normal exit.
@@ -123,3 +123,50 @@ output is a single JSON result. Build and driver output goes to stderr.
   installation, daemon configuration or system-wide mount is needed.
 
 Run `python3 -B -m unittest discover -s script -p 'test_*view.py'`.
+
+### Adaptive build selection
+
+Pass `--strategy auto` before the command separator. Omitting the option
+keeps the original shared-base behavior. Explicit `--strategy independent`
+(or `--independent`), `--strategy shared` and `--strategy shared-casfs`
+pin the strategy for a batch. Selection never runs a second build to
+collect a comparison.
+
+* One workspace always uses an independent output in auto mode. Without
+  comparable timings, use shared output only for at least four views,
+  128 distinct verified inputs and 4 MiB of verified input bytes. These
+  conservative starting points are provisional. Repository size alone
+  cannot predict compile cost.
+* To learn from past invocations, pass `--history-dir /private/directory`
+  to both forced and automatic runs. Use an existing directory owned by
+  the current user with mode 0700 outside the source. Use one directory
+  per trust domain, hardware and workload. Keep the command and driver
+  arguments stable. A driver should use environment variables for
+  per-run log paths. No implicit history is written.
+* Once both local modes have at least three recent successful batches,
+  compare median `total_s` including the producer, projection and final
+  checks. Prefer sharing for at least 5% lower time, or at least 20% less
+  output with at most 2% extra time. Otherwise prefer independent output.
+  The advisory history includes at most nine samples per mode per key
+  from the last 14 days. There is no background exploration. Unobserved
+  alternatives require explicit runs to provide evidence.
+* CASFS is optional. Supply the same `--casfs-parent` path to every
+  comparable mode. The CASFS mode requires an existing private, writable
+  CASFS directory outside the source and a Git SHA-1 tree. It stages one
+  verified fork with the source timestamps and binds it read-only into
+  each namespace. Build outputs stay on the ordinary local filesystem.
+  Auto mode requires three CASFS samples and at least 5% lower median
+  time than **both** local alternatives. This measures the whole batch,
+  including projection, instead of guessing source hits from output
+  size. An unavailable mount falls back to a local choice in auto mode.
+  Explicit CASFS requests and validation failures fail closed. The
+  controller never loads a kernel module or creates a CASFS mount.
+* The JSON result includes `requested_strategy`, `strategy`, `decision`,
+  `fallback`, `observations`, `history_status` and `policy_key`. With
+  history enabled, the key hashes the tree, input list, command, driver,
+  tool digests, selected environment and machine details. It can guide
+  scheduling only. It grants no access and never retrieves artifacts.
+  Only timing and output size samples are stored, after successful
+  cleanup. Missing or invalid telemetry cannot bypass any build check.
+  Concurrent updates are atomic and best effort. Busy writers may skip
+  a sample. History files for old keys are not automatically deleted.

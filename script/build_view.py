@@ -7,6 +7,7 @@ This is not a sandbox for untrusted commands. See script/README.md.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -26,7 +27,8 @@ set -eu
 cd "$1"
 part=$2
 mode=$3
-shift 3
+inputs=$4
+shift 4
 bind_ro() {
     /usr/bin/mount -in --bind "$1" "$2"
     /usr/bin/mount -in -o remount,bind,ro "$2"
@@ -36,7 +38,10 @@ overlay() {
         "lowerdir=$PWD/$1,upperdir=$PWD/$part/$2,workdir=$PWD/$part/$2-work,userxattr,index=off" \
         "view/$2"
 }
-bind_ro inputs inputs
+if [ "$inputs" != "$PWD/inputs" ]; then
+    bind_ro "$inputs" "$inputs"
+fi
+bind_ro "$inputs" inputs
 if [ "$part" = producer ]; then
     bind_ro inputs view/src
     /usr/bin/mount -in --bind producer/out view/out
@@ -105,27 +110,76 @@ def worker(index, artifact, after, *command):
                        env=dict(os.environ, SCORPIO_VIEW_INDEX=index))
 
 
-def batch(args, root):
+def batch(args, root, stack):
+    from build_policy import choose, cold_start, read_history, summarize, workload_key
     from stage_hot_view import stage
 
     started = time.monotonic()
     for name in ("view/src", "view/out", "view/cargo"):
         (root / name).mkdir(parents=True)
     names = [os.fsdecode(x) for x in args.paths.read_bytes().split(b"\n") if x]
-    hot = stage(args.source, args.repo, args.tree, names, root,
-                budget=args.max_bytes, jobs=args.read_jobs)
-    Path(hot["views"][0]).rename(root / "inputs")
-    staged = time.monotonic()
-    env = dict(os.environ, CARGO_HOME=str(root / "view/cargo"),
-               CARGO_TARGET_DIR=str(root / "view/out"), CARGO_NET_OFFLINE="true")
-    for name in ("CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR", "SCORPIO_VIEW_INDEX"):
-        env.pop(name, None)
 
     def fingerprints():
         return [digest(p) for p in args.tool]
 
-    mode = "independent" if args.independent else "shared"
     tools = fingerprints()
+    key = None
+    stats = {}
+    history_status = "disabled"
+    if args.history_dir is not None:
+        key = workload_key(args, names, tools)
+        try:
+            stats = summarize(read_history(args.history_dir, key))
+            history_status = "read"
+        except (OSError, ValueError, RecursionError) as exc:
+            # Telemetry cannot override source, tool or artifact checks.
+            history_status = "unavailable"
+            print(f"ignoring performance history: {exc}", file=sys.stderr)
+
+    choice, reason = choose(args.strategy, args.workspaces, stats,
+                            args.casfs_parent is not None)
+    projection = root
+    fallback = None
+    if choice == "shared-casfs":
+        # Never install or mount CASFS. Only use a caller-supplied mount.
+        parent = args.casfs_parent.resolve()
+        available = False
+        if len(args.tree) == 40 and parent.is_dir():
+            try:
+                fs = subprocess.run(["findmnt", "-nro", "FSTYPE", "-T", parent],
+                                    capture_output=True)
+                available = fs.returncode == 0 and fs.stdout.strip() == b"casfs"
+            except FileNotFoundError:
+                pass
+        if not available:
+            if args.strategy != "auto":
+                raise ValueError("shared-casfs requires an existing CASFS mount and Git SHA-1")
+            fallback = "casfs_unavailable"
+            choice, reason = choose("auto", args.workspaces, stats, False)
+        else:
+            if parent.is_relative_to(args.source.resolve(strict=True)):
+                raise ValueError("CASFS staging must be outside the source")
+            projection = Path(stack.enter_context(tempfile.TemporaryDirectory(
+                prefix="scorpio-inputs-", dir=parent)))
+
+    stage_start = time.monotonic()
+    hot = stage(args.source, args.repo, args.tree, names, projection,
+                forks=int(choice == "shared-casfs"), budget=args.max_bytes, jobs=args.read_jobs)
+    inputs = Path(hot["views"][0])
+    if choice == "shared-casfs":
+        # Keep the verified fork on its own filesystem. Each namespace
+        # binds the same immutable input before installing private uppers.
+        (root / "inputs").mkdir()
+    else:
+        inputs = inputs.rename(root / "inputs")
+    staged = time.monotonic()
+    if choice is None:
+        choice, reason = cold_start(args.workspaces, hot["files"], hot["logical_bytes"])
+    mode = "independent" if choice == "independent" else "shared"
+    env = dict(os.environ, CARGO_HOME=str(root / "view/cargo"),
+               CARGO_TARGET_DIR=str(root / "view/out"), CARGO_NET_OFFLINE="true")
+    for name in ("CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR", "SCORPIO_VIEW_INDEX"):
+        env.pop(name, None)
 
     def launch(index):
         part = root / index
@@ -134,14 +188,14 @@ def batch(args, root):
         child = subprocess.run([
             "/usr/bin/unshare", "--map-current-user", "--mount", "--keep-caps",
             "--propagation", "private", "/bin/sh", "-c", _MOUNT, "build-view",
-            root, index, mode, sys.executable, "-I", "-B", Path(__file__).resolve(),
+            root, index, mode, inputs, sys.executable, "-I", "-B", Path(__file__).resolve(),
             "--worker", index, args.artifact, args.after, *args.command,
         ], env=env, stdout=sys.stderr)
         if child.returncode:
             raise RuntimeError(f"build view {index} exited with status {child.returncode}")
 
     base_hash = None
-    if not args.independent:
+    if mode == "shared":
         launch("producer")
         output = root / "producer/out"
         base_hash = seal(output, args.artifact)
@@ -166,12 +220,17 @@ def batch(args, root):
                                     env=dict(os.environ, LC_ALL="C"))
     size = int(usage.splitlines()[-1].split()[0])
     return dict(tree=args.tree, files=hot["files"], workspaces=args.workspaces,
-                stage_s=staged - started, output_bytes=size,
+                strategy=choice, requested_strategy=args.strategy, decision=reason,
+                fallback=fallback, logical_bytes=hot["logical_bytes"], policy_key=key,
+                history_status=history_status, observations=stats,
+                stage_s=staged - stage_start, output_bytes=size,
                 base_sha256=base_hash, prepare_s=ready - started,
                 total_s=done - started)
 
 
 def main():
+    from build_policy import MODES, record
+
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("source", "repo", "paths", "parent"):
         p.add_argument("--" + name, type=Path, required=True)
@@ -183,7 +242,14 @@ def main():
     p.add_argument("--read-jobs", type=int, default=8)
     p.add_argument("--max-bytes", type=int, default=128 << 20)
     p.add_argument("--after", default="", help="per-view driver, split as argv, no shell")
-    p.add_argument("--independent", action="store_true", help="control with empty outputs")
+    strategy = p.add_mutually_exclusive_group()
+    strategy.add_argument("--strategy", choices=("auto", *MODES),
+                          help="select automatically or force a mode (default: shared)")
+    strategy.add_argument("--independent", action="store_const", dest="strategy",
+                          const="independent", help="alias for --strategy independent")
+    p.set_defaults(strategy="shared")
+    p.add_argument("--history-dir", type=Path, help="existing private directory for timings")
+    p.add_argument("--casfs-parent", type=Path, help="existing private CASFS staging directory")
     p.add_argument("command", nargs=argparse.REMAINDER)
     args = p.parse_args()
     if args.command[:1] == ["--"]:
@@ -194,8 +260,22 @@ def main():
             or Path(args.artifact).is_absolute()
             or any(c in ("", ".", "..") for c in args.artifact.split("/"))):
         p.error("invalid command, user, count, mount path or artifact")
-    with tempfile.TemporaryDirectory(prefix="scorpio-batch-", dir=parent) as scratch:
-        result = batch(args, Path(scratch))
+    if args.strategy == "shared-casfs" and args.casfs_parent is None:
+        p.error("shared-casfs needs --casfs-parent")
+    if args.history_dir is not None:
+        if args.history_dir.resolve().is_relative_to(args.source.resolve(strict=True)):
+            p.error("--history-dir must be outside the source")
+    with ExitStack() as stack:
+        scratch = stack.enter_context(tempfile.TemporaryDirectory(
+            prefix="scorpio-batch-", dir=parent))
+        result = batch(args, Path(scratch), stack)
+    if result["history_status"] == "read":
+        try:
+            record(args.history_dir, result)
+            result["history_status"] = "recorded"
+        except (OSError, ValueError, RecursionError) as exc:
+            result["history_status"] = "skipped"
+            print(f"skipping performance history update: {exc}", file=sys.stderr)
     print(json.dumps(result))
 
 
