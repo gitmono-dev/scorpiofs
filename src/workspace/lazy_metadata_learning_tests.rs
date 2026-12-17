@@ -331,6 +331,62 @@ async fn concurrent_workspaces_share_only_verified_directory_hints() {
 }
 
 #[tokio::test]
+async fn background_subdirectory_hints_outlive_lookup_and_reuse_or_retry_after_publication() {
+    let _fixture = LEARNING_FIXTURES.acquire().await.unwrap();
+    for fail in [false, true] {
+        let server = Server::new(fixture(0)).await;
+        let temp = tempfile::tempdir().unwrap();
+        let reader = server.reader().await;
+        let (first, controls) = managed(&temp, 870, &reader);
+        let view = Mst2Fuse::from_reader_lazy_deferred(
+            reader.clone(),
+            Some(first.clone()),
+            Default::default(),
+        )
+        .await
+        .unwrap()
+        .with_async_hints(true);
+        let bytes = &server.fixture.pages["/stable"];
+        let path = page_path(&first, bytes);
+        let mut hook = page_write_hooks::install(&path, fail);
+        // Hold the actual IO job between fsync and rename. The lookup must
+        // still complete and dropping its mount must not release IO credits.
+        let limit = Duration::from_secs(10);
+        assert!(
+            tokio::time::timeout(limit, nested_file(&view))
+                .await
+                .unwrap()
+                > 1
+        );
+        tokio::time::timeout(limit, hook.entered()).await.unwrap();
+        drop(view);
+        assert!(!path.exists());
+        assert!(reader.content_usage().construction_bytes > 0);
+        assert!(page_path(&first, &server.fixture.pages["/"]).is_file());
+        metadata_only(&first, &server.fixture, &controls);
+        let pending_store = Arc::downgrade(&first);
+        drop(first);
+        assert!(pending_store.upgrade().is_some());
+        let right = server.reader().await;
+        let (second, _) = managed(&temp, 871, &right);
+        let peer = Mst2Fuse::from_reader_lazy(right, Some(second))
+            .await
+            .unwrap();
+        let mut waiter = std::pin::pin!(nested_file(&peer));
+        assert!(futures::poll!(&mut waiter).is_pending());
+        assert_eq!(server.fixture.metadata_calls.load(Ordering::SeqCst), 2);
+        hook.release();
+        assert!(tokio::time::timeout(limit, waiter).await.unwrap() > 1);
+        assert_eq!(
+            server.fixture.metadata_calls.load(Ordering::SeqCst),
+            if fail { 3 } else { 2 }
+        );
+        assert_eq!(fs::read(path).unwrap(), *bytes);
+        assert_eq!(reader.content_usage().construction_bytes, 0);
+    }
+}
+
+#[tokio::test]
 async fn waiter_refetches_after_failed_shared_hint_write() {
     let _fixture = LEARNING_FIXTURES.acquire().await.unwrap();
     let server = Server::new(fixture(0)).await;

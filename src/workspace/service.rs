@@ -147,12 +147,13 @@ pub struct WorkspaceService {
     hydrations: Arc<Semaphore>,
     shutting_down: AtomicBool,
     cache_worker_started: AtomicBool,
+    async_hints: bool,
     observer: Option<Arc<WorkspaceObserver>>,
 }
 
 impl WorkspaceService {
     pub fn new(client: Mst2Client, config: WorkspaceConfig) -> Result<Arc<Self>, WorkspaceError> {
-        Self::new_inner(client, config, None)
+        Self::new_with_options(client, config, None, false)
     }
 
     pub fn new_with_observer(
@@ -160,13 +161,14 @@ impl WorkspaceService {
         config: WorkspaceConfig,
         observer: Arc<WorkspaceObserver>,
     ) -> Result<Arc<Self>, WorkspaceError> {
-        Self::new_inner(client, config, Some(observer))
+        Self::new_with_options(client, config, Some(observer), false)
     }
 
-    fn new_inner(
+    pub(crate) fn new_with_options(
         client: Mst2Client,
         mut config: WorkspaceConfig,
         observer: Option<Arc<WorkspaceObserver>>,
+        async_hints: bool,
     ) -> Result<Arc<Self>, WorkspaceError> {
         if config.max_workspaces == 0
             || config.max_operations == 0
@@ -193,6 +195,7 @@ impl WorkspaceService {
             entries: StdMutex::new(HashMap::new()),
             shutting_down: AtomicBool::new(false),
             cache_worker_started: AtomicBool::new(false),
+            async_hints,
             observer,
         }))
     }
@@ -526,6 +529,7 @@ impl WorkspaceService {
                     ),
                 )
                 .await?
+                .with_async_hints(self.async_hints)
             } else {
                 trace_async(
                     "root_metadata_proof",

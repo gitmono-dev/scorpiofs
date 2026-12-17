@@ -40,6 +40,9 @@ enum Commands {
         /// Aggregate actual mount/CAS work as numeric checkpoints; no paths or bodies.
         #[arg(long)]
         workspace_read_profile: bool,
+        /// Publish verified lazy subdirectory cache hints in the background (best effort).
+        #[arg(long)]
+        workspace_async_hints: bool,
         /// Write bounded workspace binding evidence to a new absolute JSONL file.
         #[arg(long, requires = "workspace_observation_run_id")]
         workspace_observation_jsonl: Option<PathBuf>,
@@ -209,13 +212,20 @@ async fn main() {
     let code = match cli.command {
         Commands::Serve {
             workspace_read_profile,
+            workspace_async_hints,
             workspace_observation_jsonl,
             workspace_observation_run_id,
         } => {
             let observation = workspace_observation_jsonl
                 .zip(workspace_observation_run_id)
                 .map(|(path, run_id)| cli::ObservationFileOptions { path, run_id });
-            cli::serve_with_diagnostics(cli.http_addr, observation, workspace_read_profile).await
+            cli::serve_with_options(
+                cli.http_addr,
+                observation,
+                workspace_read_profile,
+                workspace_async_hints,
+            )
+            .await
         }
         Commands::Workspace { .. } => unreachable!("workspace handled before config init"),
         Commands::Config {
@@ -245,10 +255,12 @@ mod tests {
             match parsed.command {
                 Commands::Serve {
                     workspace_read_profile,
+                    workspace_async_hints,
                     workspace_observation_jsonl,
                     workspace_observation_run_id,
                 } => {
                     assert_eq!(workspace_read_profile, expected);
+                    assert!(!workspace_async_hints);
                     assert!(workspace_observation_jsonl.is_none());
                     assert!(workspace_observation_run_id.is_none());
                 }
@@ -256,5 +268,16 @@ mod tests {
             }
         }
         assert!(Cli::try_parse_from(["scorpio", "doctor", "--workspace-read-profile"]).is_err());
+        assert!(matches!(
+            Cli::try_parse_from(["scorpio", "serve", "--workspace-async-hints"])
+                .unwrap()
+                .command,
+            Commands::Serve {
+                workspace_async_hints: true,
+                workspace_read_profile: false,
+                ..
+            }
+        ));
+        assert!(Cli::try_parse_from(["scorpio", "doctor", "--workspace-async-hints"]).is_err());
     }
 }

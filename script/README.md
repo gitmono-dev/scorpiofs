@@ -123,6 +123,24 @@ output is a single JSON result. Build and driver output goes to stderr.
 
 Run `python3 -B -m unittest discover -s script -p 'test_*view.py'`.
 
+### Publishing lazy directory hints in the background (opt-in)
+
+For a source tree mounted by ScorpioFS, start the owning daemon with
+`scorpio serve --workspace-async-hints` before creating a lazy workspace.
+The default remains synchronous. The flag only affects the best-effort
+disk cache of verified subdirectory pages. The root, full delivery, proof
+and lease checks, the Git input manifest and build-base validation keep
+their existing behavior.
+
+This can reduce input staging time when independent lookups spend time
+waiting for cache writes. An admitted writer retains the original store,
+byte credits, directory miss ownership and one of four process-wide job
+slots through IO. The file is still synced and renamed atomically. A busy
+writer pool can skip more hints, so a later workspace may fetch more
+metadata. A successful lookup does not promise persistence of these hints.
+Compare `stage_s` and subsequent metadata requests on your workload. Omit
+the flag on the next daemon start to switch back.
+
 ### Sharing output data on metadata changes (opt-in)
 
 On Linux, the input reader now pins directories with `O_PATH` and reads up

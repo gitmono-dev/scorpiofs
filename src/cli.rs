@@ -67,6 +67,16 @@ pub async fn serve_with_diagnostics(
     observation: Option<ObservationFileOptions>,
     read_profile: bool,
 ) -> i32 {
+    serve_with_options(http_addr, observation, read_profile, false).await
+}
+
+/// Opt into background hint publication independently of diagnostics.
+pub async fn serve_with_options(
+    http_addr: SocketAddr,
+    observation: Option<ObservationFileOptions>,
+    read_profile: bool,
+    async_hints: bool,
+) -> i32 {
     // Bind the HTTP listener up-front so a bind failure is a clean exit (code 4)
     // rather than a panic inside the daemon task.
     let listener = match tokio::net::TcpListener::bind(http_addr).await {
@@ -98,12 +108,8 @@ pub async fn serve_with_diagnostics(
     let mut workspace_config =
         WorkspaceConfig::new(paths.workspace_root.into(), paths.cache_root.into());
     workspace_config.read_profile = read_profile;
-    let initialized = match &observer {
-        Some(observer) => {
-            WorkspaceService::new_with_observer(client, workspace_config, observer.clone())
-        }
-        None => WorkspaceService::new(client, workspace_config),
-    };
+    let initialized =
+        WorkspaceService::new_with_options(client, workspace_config, observer.clone(), async_hints);
     let service = match initialized {
         Ok(service) => service,
         Err(error) => {

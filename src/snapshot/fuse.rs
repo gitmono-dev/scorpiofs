@@ -340,6 +340,7 @@ pub struct Mst2Fuse {
     store: Option<Arc<DurableStore>>,
     /// Hints only, in the real owned workspace's authorized scope directory.
     scope_pages: Option<ScopeCache>,
+    async_hints: bool,
     shared_objects: Option<Arc<SharedObjects>>,
     /// Retained for all reads of one local mount; no reader or wire fallback.
     local_cas: Option<LocalCasScope>,
@@ -349,6 +350,11 @@ pub struct Mst2Fuse {
 }
 
 impl Mst2Fuse {
+    pub(crate) fn with_async_hints(mut self, enabled: bool) -> Self {
+        self.async_hints = enabled;
+        self
+    }
+
     pub(crate) fn with_read_profile(mut self, profile: Option<Arc<ReadProfile>>) -> Self {
         self.read_profile = profile;
         self
@@ -662,6 +668,7 @@ impl Mst2Fuse {
             reader: Some(reader),
             store,
             scope_pages,
+            async_hints: false,
             local_cas: None,
             state: StdMutex::new(state),
             metadata_limits,
@@ -931,41 +938,54 @@ impl Mst2Fuse {
                     (Ok(learned), Some(miss)) if !path.is_empty() && miss.has_waiters() => {
                         miss.share(learned.hints);
                     }
-                    (Ok(learned), _writer) => {
+                    (Ok(learned), writer) => {
                         let scope = cache.dir().to_path_buf();
                         let store = store.clone();
-                        let result = super::stage::trace_blocking(
-                            "lazy_metadata_page_learning",
-                            move || {
-                                // Move the whole owner, not just its pages via
-                                // a Rust 2021 disjoint closure-field capture.
-                                let owned_pages = learned;
-                                let _cache_io =
-                                    super::cache_retention::io_guard(store.content_dir())?;
-                                let cache = ScopeCache::open(scope)?;
-                                // Wide directories can have many radix pages. Keep
-                                // the admitted payload alive, batch only references.
-                                let mut batch =
-                                    Vec::with_capacity(owned_pages.hints.pages.len().min(64));
-                                for (id, bytes) in &owned_pages.hints.pages {
-                                    batch.push((
-                                        crate::snapshot::frames::parse_digest(id)?,
-                                        bytes.as_slice(),
-                                    ));
-                                    if batch.len() == 64 {
-                                        cache.put_verified_pages(&batch)?;
-                                        batch.clear();
+                        let publish = async move {
+                            let result = super::stage::trace_blocking(
+                                "lazy_metadata_page_learning",
+                                move || {
+                                    // Move the whole owner, not just its pages via
+                                    // a Rust 2021 disjoint closure-field capture.
+                                    // Keep a racing mount behind the *actual* writer,
+                                    // even after the requesting lookup has returned.
+                                    let _writer = writer;
+                                    let owned_pages = learned;
+                                    let _cache_io =
+                                        super::cache_retention::io_guard(store.content_dir())?;
+                                    let cache = ScopeCache::open(scope)?;
+                                    // Wide directories can have many radix pages. Keep
+                                    // the admitted payload alive, batch only references.
+                                    let mut batch =
+                                        Vec::with_capacity(owned_pages.hints.pages.len().min(64));
+                                    for (id, bytes) in &owned_pages.hints.pages {
+                                        batch.push((
+                                            crate::snapshot::frames::parse_digest(id)?,
+                                            bytes.as_slice(),
+                                        ));
+                                        if batch.len() == 64 {
+                                            cache.put_verified_pages(&batch)?;
+                                            batch.clear();
+                                        }
                                     }
-                                }
-                                cache.put_verified_pages(&batch)?;
-                                Ok::<_, SnapshotError>(())
-                            },
-                        )
-                        .await;
-                        // Hints grant no authority or completeness. A capacity
-                        // or publication failure cannot invalidate the view.
-                        if !matches!(&result, Ok(Ok(()))) {
-                            tracing::debug!(?result, "lazy metadata page learning deferred");
+                                    cache.put_verified_pages(&batch)?;
+                                    Ok::<_, SnapshotError>(())
+                                },
+                            )
+                            .await;
+                            // Hints grant no authority or completeness. A capacity
+                            // or publication failure cannot invalidate the view.
+                            if !matches!(&result, Ok(Ok(()))) {
+                                tracing::debug!(?result, "lazy metadata page learning deferred");
+                            }
+                        };
+                        // Never detach proof, lease checks or root discovery. Both
+                        // process-wide permits and payload credits were acquired
+                        // before scheduling, so there is no unbounded write queue.
+                        if self.async_hints && !path.is_empty() {
+                            tokio::spawn(publish);
+                        } else {
+                            publish.await;
                         }
                     }
                     (Err(error), _) => {
@@ -1142,6 +1162,7 @@ impl Mst2Fuse {
             reader,
             store,
             scope_pages: None,
+            async_hints: false,
             shared_objects: None,
             local_cas: None,
             state: StdMutex::new(state),
@@ -1246,6 +1267,7 @@ impl Mst2Fuse {
             reader,
             store,
             scope_pages: None,
+            async_hints: false,
             shared_objects: None,
             local_cas: None,
             state: StdMutex::new(state),
