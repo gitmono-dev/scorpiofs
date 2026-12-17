@@ -28,6 +28,54 @@ class OutputTests(unittest.TestCase):
         os.utime(self.file, ns=(st.st_atime_ns, st.st_mtime_ns))
         self.assertNotEqual(before, seal(self.out, "bin"))
 
+    def test_calibration_checks_each_sample_and_prefers_fewer_workers_on_near_ties(self):
+        from unittest.mock import patch
+        import bench_build_verify as bench
+
+        expected = seal(self.out, "bin")
+        sample = bench.measure(self.out, "bin", expected, 3)
+        self.assertEqual(len(sample["rows"]), 12)
+        for n in (1, 2, 4, 8):
+            self.assertEqual(sum(r["jobs"] == n for r in sample["rows"]), 3)
+        with patch.object(bench, "seal", side_effect=[expected, "0" * 64]):
+            with self.assertRaisesRegex(ValueError, "differs"):
+                bench.measure(self.out, "bin", expected, 3)
+        for rounds in (2, 26):
+            with self.assertRaises(ValueError):
+                bench.measure(self.out, "bin", expected, rounds)
+
+        # One very short result must not win against three stable timings.
+        clock = iter([n for cost in (5, 1.02, 1, 2, 2, 1, 1.02, 5, 1, 0.01, 2, 1.02)
+                      for n in (0, cost)])
+        with patch.object(bench.time, "monotonic", side_effect=clock), \
+                patch.object(bench, "seal", return_value=expected):
+            self.assertEqual(bench.measure(self.out, "bin", expected, 3)["selected"], 4)
+
+    def test_parallel_seal_keeps_manifest_and_hashes_aliases_once(self):
+        from unittest.mock import patch
+        import build_view
+
+        self.file.write_bytes(b"z" * (2 << 20))
+        (self.out / "other").write_bytes(b"a" * (1 << 20))
+        (self.out / "alias").hardlink_to(self.file)
+        for i in range(270):
+            (self.out / f"entry-{i}").touch()
+        expected = seal(self.out, "bin")
+        with patch.object(build_view, "_large_digest", wraps=build_view._large_digest) as work:
+            self.assertEqual(seal(self.out, "bin", jobs=4), expected)
+            self.assertEqual(work.call_count, 2)
+        with patch.object(build_view, "_large_digest", side_effect=OSError("read failed")):
+            with self.assertRaisesRegex(OSError, "read failed"):
+                seal(self.out, "bin", jobs=4)
+        before = self.file.stat()
+        self.file.unlink()
+        self.file.write_bytes(b"z" * (2 << 20))
+        with self.assertRaisesRegex(ValueError, "output changed"):
+            build_view._large_digest(self.file, before)
+        (self.out.parent / "outside").hardlink_to(self.file)
+        with self.assertRaisesRegex(ValueError, "hard link"):
+            seal(self.out, "bin", jobs=4)
+
     def test_external_links_and_missing_output(self):
         with self.assertRaises(ValueError):
             seal(self.out, "missing")
@@ -256,8 +304,8 @@ else:
         cold = self.cached("--metacopy", "--history-dir", history)
         self.assertTrue(cold["metacopy"])
         self.assertEqual(cold["cache_status"], "published")
-        hit = self.cached("--metacopy", "--history-dir", history)
-        self.assertEqual(hit["policy_key"], cold["policy_key"])
+        hit = self.cached("--metacopy", "--history-dir", history, "--batches", "2")
+        self.assertNotEqual(hit["policy_key"], cold["policy_key"])
         self.assertEqual(hit["cache_status"], "hit")
         self.assertEqual(cold["base_sha256"], hit["base_sha256"])
         self.assertEqual((self.src / "input").read_bytes(), b"base")
@@ -279,6 +327,72 @@ else:
         self.assertEqual(first["cache_key"], second["cache_key"])
         self.assertNotEqual(first["policy_key"], second["policy_key"])
         self.assertEqual((self.root / "cold").read_text(), "built\n")
+
+    def test_successive_batches_reset_state_and_preserve_producer_identity(self):
+        (self.root / "cache").mkdir(mode=0o700)
+        history = self.root / "history"
+        history.mkdir(mode=0o700)
+        (self.root / "driver.py").write_text(RECIPE + """
+if sys.argv[2] == "after" and "SCORPIO_VIEW_BATCH" in os.environ:
+    batch = os.environ["SCORPIO_VIEW_BATCH"]
+    assert (out / "bin").read_text() == index
+    with (log / (batch + "-" + index)).open("x") as f:
+        f.write(str(Path.cwd()))
+""")
+        first = self.cached("--history-dir", history)
+        self.assertEqual(first["batches"], 1)
+        many = self.cached("--batches", "3", "--verify-jobs", "4", "--history-dir", history)
+        self.assertEqual(many["cache_status"], "hit")
+        self.assertEqual(many["cache_key"], first["cache_key"])
+        self.assertEqual(many["base_sha256"], first["base_sha256"])
+        self.assertNotEqual(many["policy_key"], first["policy_key"])
+        self.assertEqual(many["verify_jobs"], 4)
+        self.assertEqual([x["batch"] for x in many["batch_results"]], [0, 1, 2])
+        for result in many["batch_results"]:
+            self.assertEqual(result["output_bytes"], many["base_bytes"] + result["private_bytes"])
+        for batch in range(3):
+            for i in range(2):
+                path = (self.root / f"{batch}-{i}").read_text()
+                self.assertEqual(path, (self.root / "0").read_text())
+        self.assertEqual((self.root / "cold").read_text(), "built\n")
+        self.assertFalse(list(self.root.glob("scorpio-batch-*")))
+
+    def test_next_batch_never_starts_after_a_tool_changes(self):
+        (self.root / "cache").mkdir(mode=0o700)
+        (self.root / "driver.py").write_text(RECIPE + """
+if sys.argv[2] == "after":
+    batch = os.environ["SCORPIO_VIEW_BATCH"]
+    (log / ("seen-" + batch)).touch()
+    if batch == "0" and index == "0":
+        (log / "tool").write_text("drift")
+""")
+        result = self.cache_run("--batches", "2")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("tool changed during consumer build", result.stderr)
+        self.assertFalse(result.stdout)
+        self.assertTrue((self.root / "seen-0").exists())
+        self.assertFalse((self.root / "seen-1").exists())
+        self.assertFalse(list(self.root.glob("scorpio-batch-*")))
+
+    def test_failed_batch_aborts_remaining_consumers_and_cleans_up(self):
+        (self.root / "cache").mkdir(mode=0o700)
+        (self.root / "driver.py").write_text(RECIPE + """
+if sys.argv[2] == "after":
+    batch = os.environ["SCORPIO_VIEW_BATCH"]
+    (log / ("started-" + batch)).touch()
+    if batch == "1":
+        sys.exit(42)
+""")
+        for flags in [("--batches", "0"), ("--batches", "65"), ("--verify-jobs", "9")]:
+            self.assertNotEqual(self.cache_run(*flags).returncode, 0)
+        self.assertFalse((self.root / "cold").exists())
+        result = self.cache_run("--batches", "3")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(result.stdout)
+        self.assertTrue((self.root / "started-0").exists())
+        self.assertTrue((self.root / "started-1").exists())
+        self.assertFalse((self.root / "started-2").exists())
+        self.assertFalse(list(self.root.glob("scorpio-batch-*")))
 
     def test_persistent_across_checkouts_and_widths(self):
         (self.root / "cache").mkdir(mode=0o700)

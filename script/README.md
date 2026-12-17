@@ -218,6 +218,57 @@ build_views "$tmp/second" 1 auto
   a small amount of disk space. Only the clean base persists. New views
   never inherit previous worktree edits or their private incremental files.
 
+### Successive groups on a fixed snapshot
+
+Pass `--batches 2 --workspaces 16` before the command separator to open
+two successive groups of 16 consumers. The maximum concurrency remains
+16. The controller stages one immutable source projection, then creates
+new private source, target and Cargo home directories for every group.
+A shared run acquires or produces the base once. Each group verifies
+the tools and output seal again before the next group can start.
+Independent mode still builds each consumer separately.
+
+* Use a single fixed, authorized source and trusted recipe throughout
+  the invocation. Only changes inside a private view are supported.
+  Reopen the controller when the snapshot, inputs or authorization change.
+  A separate invocation always reads and verifies its own source again.
+* The default is one group. Choose 1 to 64 groups. When more than one
+  group is requested, the `--after` hook gets a zero-based
+  `SCORPIO_VIEW_BATCH` as well as the zero-based `SCORPIO_VIEW_INDEX`.
+  Use both to distinguish log files outside the view. The hook and build
+  command must finish all work before returning. A failed group aborts
+  the invocation without a success record.
+* `batch_results` records consumer wall time, post-build verification,
+  sampling and interim cleanup, and allocated output blocks for each
+  group. The top-level byte counts refer to the last group. Adding all
+  groups double-counts the base and already discarded private files.
+  As before, `total_s` excludes the final disk sample and scratch cleanup.
+  Measure command wall time for end-to-end comparisons.
+
+### Calibrating immutable base verification
+
+Use `--verify-jobs N` to read up to N large outputs concurrently while
+sealing or verifying a base. N is 1 to 8, default 1. Files smaller than
+1 MiB stay on the calling thread. The manifest remains in sorted path
+order. Hard links share a single file hash. Verification parallelism
+and group count affect cost history but do not change base identity.
+
+A read-only helper measures the same output with 1, 2, 4 and 8 workers.
+Use the key and seal recorded by a successful trusted build. Do this
+while the storage device is otherwise idle.
+
+```sh
+python3 -B script/bench_build_verify.py \
+  --base "$cache/$key/generation/base" --artifact debug/probe \
+  --expected-seal "$base_sha256" --rounds 3
+```
+
+Every sample must match the expected SHA-256 seal. The order varies
+across rounds. The helper recommends the lowest worker count whose
+median time is within 3% of the fastest median. It does not change
+settings or create a cache. Confirm the recommendation with full builds
+under the intended concurrency and memory budget.
+
 ### Adaptive build selection
 
 Pass `--strategy auto` before the command separator. Omitting the option

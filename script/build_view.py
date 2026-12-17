@@ -6,8 +6,10 @@ The controller supplies the authorized Git input list and a fixed toolchain.
 This is not a sandbox for untrusted commands. See script/README.md.
 """
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
+from functools import partial
 import hashlib
 import json
 import os
@@ -84,36 +86,72 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def seal(root, artifact):
+def _large_digest(path, expected):
+    # An asynchronous open must still refer to the recorded file. Verify the
+    # inode and change time on the open descriptor before and after hashing.
+    def check(stream):
+        st = os.fstat(stream.fileno())
+        if (st.st_dev, st.st_ino, st.st_ctime_ns, st.st_size) != (
+                expected.st_dev, expected.st_ino, expected.st_ctime_ns, expected.st_size):
+            raise ValueError("output changed during verification")
+
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        check(f)
+        value = hashlib.file_digest(f, "sha256").hexdigest()
+        check(f)
+        return value
+
+
+def seal(root, artifact, jobs=1):
     """Reject ambiguous overlay inputs, including aliases outside the batch."""
     manifest = hashlib.sha256()
     links = {}
     found = False
-    for path in sorted(root.rglob("*")):
-        st = path.lstat()
-        name = str(path.relative_to(root))
-        if any(x.startswith(("user.overlay.", "trusted.overlay."))
-               for x in os.listxattr(path, follow_symlinks=False)):
-            raise ValueError("unexpected overlay metadata")
-        if stat.S_ISREG(st.st_mode):
-            inode = (st.st_dev, st.st_ino)
-            if inode not in links:
-                links[inode] = [name, st.st_nlink, digest(path)]
-            links[inode][1] -= 1
-            first, _, content = links[inode]
-            found |= name == artifact
-        elif stat.S_ISDIR(st.st_mode):
-            first = content = None
-        else:
-            raise ValueError(f"unsupported output type: {name!r}")
-        record = [name, st.st_mode, st.st_mtime_ns, first, content]
+    pending = deque()
+
+    def emit():
+        record = pending.popleft()
+        if isinstance(record[-1], Future):
+            record[-1] = record[-1].result()
         manifest.update(json.dumps(record, ensure_ascii=True).encode() + b"\n")
+
+    # Keep the serial manifest order and hash each inode exactly once.
+    # Only large inputs justify a task. Limit outstanding work even for a
+    # tree of very large outputs and join workers before any cleanup.
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        for path in sorted(root.rglob("*")):
+            st = path.lstat()
+            name = str(path.relative_to(root))
+            if any(x.startswith(("user.overlay.", "trusted.overlay."))
+                   for x in os.listxattr(path, follow_symlinks=False)):
+                raise ValueError("unexpected overlay metadata")
+            if stat.S_ISREG(st.st_mode):
+                inode = (st.st_dev, st.st_ino)
+                if inode not in links:
+                    if jobs > 1 and st.st_size >= 1 << 20:
+                        value = pool.submit(_large_digest, path, st)
+                    else:
+                        value = digest(path)
+                    links[inode] = [name, st.st_nlink, value]
+                links[inode][1] -= 1
+                first, _, content = links[inode]
+                found |= name == artifact
+            elif stat.S_ISDIR(st.st_mode):
+                first = content = None
+            else:
+                raise ValueError(f"unsupported output type: {name!r}")
+            pending.append([name, st.st_mode, st.st_mtime_ns, first, content])
+            if jobs == 1 or len(pending) >= 256:
+                emit()
+        while pending:
+            emit()
     if not found or any(left for _, left, _ in links.values()):
         raise ValueError("missing expected file or hard link outside build output")
     return manifest.hexdigest()
 
 
-def worker(index, artifact, after, *command):
+def worker(index, batch_id, artifact, after, *command):
     # Re-entered only after setpriv. Keep the same cwd and target path for
     # every Cargo invocation, including those launched by the optional driver.
     status = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines())
@@ -124,8 +162,10 @@ def worker(index, artifact, after, *command):
     if not stat.S_ISREG((Path(os.environ["CARGO_TARGET_DIR"]) / artifact).lstat().st_mode):
         raise ValueError("build did not produce the expected artifact")
     if after and index != "producer":
-        subprocess.run(shlex.split(after), check=True,
-                       env=dict(os.environ, SCORPIO_VIEW_INDEX=index))
+        env = dict(os.environ, SCORPIO_VIEW_INDEX=index)
+        if batch_id != "-":
+            env["SCORPIO_VIEW_BATCH"] = batch_id
+        subprocess.run(shlex.split(after), check=True, env=env)
 
 
 def batch(args, root, stack):
@@ -196,7 +236,8 @@ def batch(args, root, stack):
     mode = "independent" if choice == "independent" else "shared"
     env = dict(os.environ, CARGO_HOME=str(root / "view/cargo"),
                CARGO_TARGET_DIR=str(root / "view/out"), CARGO_NET_OFFLINE="true")
-    for name in ("CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR", "SCORPIO_VIEW_INDEX"):
+    for name in ("CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR",
+                 "SCORPIO_VIEW_INDEX", "SCORPIO_VIEW_BATCH"):
         env.pop(name, None)
 
     active = root
@@ -218,7 +259,7 @@ def batch(args, root, stack):
 
     metacopy = args.metacopy and mode == "shared"
 
-    def launch(index):
+    def launch(index, batch_id="-"):
         part = root / index
         for name in ("out", "out-work", "src", "src-work", "cargo"):
             (part / name).mkdir(parents=True)
@@ -229,7 +270,7 @@ def batch(args, root, stack):
             "--propagation", "private", "/bin/sh", "-c", _MOUNT, "build-view",
             root, index, mode, inputs, active, base, merged,
             sys.executable, "-I", "-B", Path(__file__).resolve(),
-            "--worker", index, args.artifact, args.after, *args.command,
+            "--worker", index, batch_id, args.artifact, args.after, *args.command,
         ]
         if use_meta:
             from build_metacopy import run
@@ -239,10 +280,12 @@ def batch(args, root, stack):
         if child.returncode:
             raise RuntimeError(f"build view {index} exited with status {child.returncode}")
 
+    seal_base = partial(seal, jobs=args.verify_jobs)
+
     def produce():
         launch("producer")
         output = root / "producer/out"
-        fingerprint = seal(output, args.artifact)
+        fingerprint = seal_base(output, args.artifact)
         if tools != fingerprints():
             raise ValueError("tool changed during producer build")
         return output, fingerprint
@@ -253,27 +296,46 @@ def batch(args, root, stack):
             output, base_hash = produce()
             output.rename(base)
         else:
-            base_hash = cache.acquire(produce, seal)
+            base_hash = cache.acquire(produce, seal_base)
             if tools != fingerprints():
                 raise ValueError("tool changed while acquiring build base")
     ready = time.monotonic()
-    with ThreadPoolExecutor(max_workers=args.workspaces) as pool:
-        list(pool.map(launch, map(str, range(args.workspaces))))
-    if tools != fingerprints():
-        raise ValueError("tool changed during consumer build")
-    if base_hash is not None and seal(base, args.artifact) != base_hash:
-        raise ValueError("shared output changed")
-    done = time.monotonic()
-    # Count physical output blocks once per batch (including hard links once).
-    outputs = [root / str(i) / "out" for i in range(args.workspaces)]
-    if base_hash is not None:
-        outputs.append(base)
-    usage = subprocess.check_output(["/usr/bin/du", "-sxc", "-B1", *outputs],
-                                    env=dict(os.environ, LC_ALL="C"))
-    size = int(usage.splitlines()[-1].split()[0])
-    base_bytes = int(usage.splitlines()[-2].split()[0]) if base_hash else 0
+    indices = [str(i) for i in range(args.workspaces)]
+    samples = []
+    # One immutable, verified snapshot per invocation. Only the consumer
+    # hook sees the batch number. The producer and cache identity are stable.
+    for number in range(args.batches):
+        start = time.monotonic()
+        batch_id = str(number) if args.batches > 1 else "-"
+        with ThreadPoolExecutor(max_workers=args.workspaces) as pool:
+            list(pool.map(launch, indices, [batch_id] * len(indices)))
+        finished = time.monotonic()
+        if tools != fingerprints():
+            raise ValueError("tool changed during consumer build")
+        if base_hash is not None and seal_base(base, args.artifact) != base_hash:
+            raise ValueError("shared output changed")
+        done = time.monotonic()
+        # Sample allocated blocks before releasing private output. Never add
+        # the same base twice, even when aggregating many batches.
+        outputs = [root / index / "out" for index in indices]
+        if base_hash is not None:
+            outputs.append(base)
+        usage = subprocess.check_output(["/usr/bin/du", "-sxc", "-B1", *outputs],
+                                        env=dict(os.environ, LC_ALL="C"))
+        size = int(usage.splitlines()[-1].split()[0])
+        base_bytes = int(usage.splitlines()[-2].split()[0]) if base_hash else 0
+        if number + 1 < args.batches:
+            # Every mount namespace has exited. Move entire consumer trees
+            # into TemporaryDirectory for its mode-000 workdir cleanup.
+            with tempfile.TemporaryDirectory(dir=root) as trash:
+                for index in indices:
+                    (root / index).rename(Path(trash) / index)
+        samples.append(dict(batch=number, consumers_s=finished - start,
+                            verify_s=done - finished, private_bytes=size - base_bytes,
+                            output_bytes=size, sample_cleanup_s=time.monotonic() - done))
     return dict(tree=args.tree, files=hot["files"], workspaces=args.workspaces,
-                metacopy=metacopy,
+                metacopy=metacopy, batches=args.batches, batch_results=samples,
+                verify_jobs=args.verify_jobs,
                 cache_status=cache.status if cache else "disabled",
                 cache_key=cache.key if cache else None,
                 cache_wait_s=cache.wait_s if cache else 0.0,
@@ -297,6 +359,10 @@ def main():
                    help="pinned toolchain file to check before/after, repeatable")
     p.add_argument("--artifact", required=True, help="regular file under CARGO_TARGET_DIR")
     p.add_argument("--workspaces", type=int, required=True)
+    p.add_argument("--verify-jobs", type=int, choices=range(1, 9), default=1,
+                   help="parallel readers for large files in the immutable output base")
+    p.add_argument("--batches", type=int, default=1,
+                   help="successive fresh groups on one fixed authorized source (1-64)")
     p.add_argument("--read-jobs", type=int, default=8)
     p.add_argument("--max-bytes", type=int, default=128 << 20)
     p.add_argument("--after", default="", help="per-view driver, split as argv, no shell")
@@ -317,7 +383,8 @@ def main():
     if args.command[:1] == ["--"]:
         args.command.pop(0)
     parent = args.parent.resolve(strict=True)
-    if (not args.command or not 1 <= args.workspaces <= 64 or os.geteuid() == 0
+    if (not args.command or not 1 <= args.workspaces <= 64
+            or not 1 <= args.batches <= 64 or os.geteuid() == 0
             or any(c in str(parent) for c in ",:\\\n")
             or Path(args.artifact).is_absolute()
             or any(c in ("", ".", "..") for c in args.artifact.split("/"))):

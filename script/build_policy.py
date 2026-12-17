@@ -27,6 +27,10 @@ def workload_key(args, names, tools):
         os.uname().machine, len(os.sched_getaffinity(0)), args.parent.stat().st_dev,
         str(args.casfs_parent) if args.casfs_parent else None,
     ]
+    if getattr(args, "verify_jobs", 1) > 1:
+        identity.append(["verify_jobs", args.verify_jobs])
+    if getattr(args, "batches", 1) > 1:
+        identity.append(["batches", args.batches])
     if getattr(args, "metacopy", False):
         identity.append("overlay-metacopy")
     return hashlib.sha256(json.dumps(identity, ensure_ascii=True).encode()).hexdigest()
