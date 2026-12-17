@@ -118,7 +118,7 @@ class BatchTests(unittest.TestCase):
     def git(self, *args):
         return subprocess.check_output(["git", "-C", self.src, *args], text=True)
 
-    def invoke(self, mode="normal", independent=False):
+    def invoke(self, mode="normal", independent=False, metacopy=False):
         command = [sys.executable, str(self.root / "driver.py"), str(self.root)]
         result = subprocess.run([
             sys.executable, "-B", Path(__file__).with_name("build_view.py"),
@@ -126,7 +126,8 @@ class BatchTests(unittest.TestCase):
             "--paths", self.root / "paths", "--parent", self.root,
             "--tool", self.root / "tool", "--artifact", "bin", "--workspaces", "4",
             "--after", shlex.join(command + ["after"]),
-            *(["--independent"] if independent else []), "--", *command, "build", mode,
+            *(["--independent"] if independent else []),
+            *(["--metacopy"] if metacopy else []), "--", *command, "build", mode,
         ], text=True, capture_output=True, timeout=30)
         self.assertEqual(list(self.root.glob("scorpio-batch-*")), [])
         self.assertEqual((self.src / "input").read_bytes(), b"base")
@@ -136,6 +137,7 @@ class BatchTests(unittest.TestCase):
         result = self.invoke(independent=independent)
         self.assertEqual(result.returncode, 0, result.stderr)
         row = json.loads(result.stdout)
+        self.assertFalse(row["metacopy"])
         self.assertEqual(row["base_sha256"] is None, independent)
         self.assertGreater(row["output_bytes"], 0)
         self.assertLessEqual(row["stage_s"], row["prepare_s"])
@@ -147,6 +149,40 @@ class BatchTests(unittest.TestCase):
 
     def test_independent_control(self):
         self.check_success(True)
+
+    def test_independent_never_needs_metacopy(self):
+        result = self.invoke(independent=True, metacopy=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(json.loads(result.stdout)["metacopy"])
+        self.assertEqual((self.root / "cold").read_text().count("built"), 4)
+
+    def test_metacopy_launcher_keeps_build_args_private_and_fails_closed(self):
+        from unittest.mock import patch
+        import build_metacopy
+
+        part = self.root / "part"
+        part.mkdir()
+        alias = self.root / "alias"
+        alias.symlink_to(self.src, target_is_directory=True)
+        argv, env = ["/a/private/command"], {"EXAMPLE": "private-value"}
+        records = []
+
+        def reject(cmd, **kwargs):
+            self.assertEqual(cmd[:3], ["/usr/bin/sudo", "-n", "--"])
+            self.assertNotIn(argv[0], str(cmd))
+            self.assertNotIn(env["EXAMPLE"], str((cmd, kwargs)))
+            request = Path(cmd[-1])
+            self.assertEqual(json.loads(request.read_bytes()), [argv, env])
+            records.append(request)
+            return subprocess.CompletedProcess(cmd, 1)
+
+        with patch.object(build_metacopy.subprocess, "run", side_effect=reject):
+            with self.assertRaises(ValueError):
+                build_metacopy.run(part, alias, argv, env)
+            self.assertFalse(records)
+            self.assertEqual(build_metacopy.run(part, self.src, argv, env).returncode, 1)
+        self.assertFalse(records[0].exists())
+        self.assertEqual(list(part.iterdir()), [part / "merged"])
 
     def test_failure_before_publication_then_fresh_retry(self):
         result = self.invoke("fail")
@@ -180,6 +216,69 @@ class BatchTests(unittest.TestCase):
         result = self.cache_run(*args, **kwargs)
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
+
+    @unittest.skipUnless(os.environ.get("SCORPIO_TEST_METACOPY") == "1",
+                         "opt in on a trusted host with noninteractive sudo")
+    def test_metacopy_hardlink_isolation(self):
+        (self.root / "cache").mkdir(mode=0o700)
+        (self.root / "driver.py").write_text("""
+import os, sys
+from pathlib import Path
+assert os.getuid() == os.geteuid() != 0
+assert os.getresuid() == (os.getuid(),) * 3
+out = Path(os.environ['CARGO_TARGET_DIR'])
+file = out/'bin'
+log = Path(sys.argv[1])
+if sys.argv[2] == 'build':
+    if not file.is_file():
+        file.write_bytes(b'A' * (4 << 20))
+        (out/'remove').write_bytes(b'remove')
+    assert file.read_bytes() == b'A' * (4 << 20)
+else:
+    idx = os.environ['SCORPIO_VIEW_INDEX']
+    upper = out.parents[1]/idx/'out'
+    alias = out/'linked'
+    alias.hardlink_to(file)
+    (out/'remove').unlink()
+    assert alias.samefile(file)
+    assert alias.read_bytes() == b'A' * (4 << 20)
+    assert (upper/'linked').stat().st_blocks * 512 < file.stat().st_size // 2
+    with alias.open('r+b') as f:
+        f.write(idx.encode())
+    assert file.read_bytes() == idx.encode() + b'A' * ((4 << 20)-1)
+    assert (out.parents[1]/'base/bin').read_bytes() == b'A' * (4 << 20)
+    Path('input').write_text(idx)
+    assert Path('input').read_text() == idx
+    (log/idx).write_text(str(os.getuid()))
+""")
+        history = self.root / "history"
+        history.mkdir(mode=0o700)
+        cold = self.cached("--metacopy", "--history-dir", history)
+        self.assertTrue(cold["metacopy"])
+        self.assertEqual(cold["cache_status"], "published")
+        hit = self.cached("--metacopy", "--history-dir", history)
+        self.assertEqual(hit["policy_key"], cold["policy_key"])
+        self.assertEqual(hit["cache_status"], "hit")
+        self.assertEqual(cold["base_sha256"], hit["base_sha256"])
+        self.assertEqual((self.src / "input").read_bytes(), b"base")
+        for i in range(2):
+            self.assertEqual((self.root / str(i)).read_text(), str(os.getuid()))
+        self.assertFalse(list(self.root.glob("scorpio-batch-*")))
+
+    @unittest.skipUnless(os.environ.get("SCORPIO_TEST_METACOPY") == "1",
+                         "opt in on a trusted host with noninteractive sudo")
+    def test_metacopy_uses_the_existing_base_but_separate_history(self):
+        (self.root / "cache").mkdir(mode=0o700)
+        history = self.root / "history"
+        history.mkdir(mode=0o700)
+        first = self.cached("--history-dir", history)
+        second = self.cached("--history-dir", history, "--metacopy")
+        self.assertFalse(first["metacopy"])
+        self.assertTrue(second["metacopy"])
+        self.assertEqual(second["cache_status"], "hit")
+        self.assertEqual(first["cache_key"], second["cache_key"])
+        self.assertNotEqual(first["policy_key"], second["policy_key"])
+        self.assertEqual((self.root / "cold").read_text(), "built\n")
 
     def test_persistent_across_checkouts_and_widths(self):
         (self.root / "cache").mkdir(mode=0o700)

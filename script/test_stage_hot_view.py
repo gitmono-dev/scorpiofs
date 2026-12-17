@@ -113,6 +113,27 @@ class HotViewTests(unittest.TestCase):
             self.run_stage(*names, jobs=8)
         self.assertEqual(list(self.out.iterdir()), [Path(result["root"])])
 
+    def test_wide_directory_reuses_pinned_parent_and_rejects_late_symlink(self):
+        from unittest.mock import patch
+        import stage_hot_view as hot
+
+        names = [f"lib/{n:03}.rs" for n in range(35)]
+        for name in names:
+            (self.src / name).write_bytes(b"abc")
+        self.git("add", ".")
+        self.tree = self.git("write-tree").decode().strip()
+        with patch.object(hot, "_parent_fd", wraps=hot._parent_fd) as opened:
+            result = self.run_stage(*names, jobs=4, budget=105)
+        self.assertEqual(result["files"], len(names))
+        self.assertGreater(opened.call_count, 1)
+        self.assertLess(opened.call_count, len(names))
+        last = self.src / names[-1]
+        last.unlink()
+        last.symlink_to(Path(names[0]).name)
+        with self.assertRaises(OSError):
+            self.run_stage(*names, jobs=4)
+        self.assertEqual(list(self.out.iterdir()), [Path(result["root"])])
+
     def test_sha256_repository(self):
         other = self.base / "other"
         subprocess.run(["git", "init", "--quiet", "--object-format=sha256", other], check=True)

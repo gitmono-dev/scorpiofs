@@ -123,6 +123,42 @@ output is a single JSON result. Build and driver output goes to stderr.
 
 Run `python3 -B -m unittest discover -s script -p 'test_*view.py'`.
 
+### Sharing output data on metadata changes (opt-in)
+
+On Linux, the input reader now pins directories with `O_PATH` and reads up
+to 16 siblings per task. Leaf opens still reject symlinks. Every file must
+match the selected Git blob and executable bit, fit the shared byte budget
+and pass the destination readback. This optimization needs no privileges.
+
+A separate switch, `--metacopy`, reduces disk traffic when a tool such as
+Rust bootstrap hard-links a large inherited file into a private sysroot.
+Add it before `--` in the shared example above. On supported OverlayFS
+kernels the upper file can refer to the lower data until a real data write.
+New files, rewrites and truncation still consume private space. The JSON
+field `metacopy` indicates use of this mount mode. The producer cache
+key stays the same. Performance history is kept separate.
+
+* Off by default. Only shared consumers use the extra mount. Independent
+  builds and the producer do not use sudo. The main ScorpioFS service and
+  ordinary mounts are unchanged.
+* Use on a trusted private Linux host with an existing noninteractive
+  sudo authorization, `/proc`, memfd support and a compatible local
+  filesystem. Linux does not support this mode with `userxattr` on the
+  tested kernel. The helper uses `sudo -n` to create a private mount
+  namespace, mount one output overlay with `nosuid,nodev` and clean up
+  its work directory on exit. Never grant a sudoers exception for this
+  command. Keep ancestors, lower, upper and work directories trusted and
+  free of other writers. Do not run untrusted builds.
+* The helper clears groups and drops to the invoking UID and GID before
+  reading the build request from an anonymous file or executing any project
+  code. Commands requiring supplementary groups may fail. If setup fails,
+  the batch reports an error. Omit the flag to use ordinary copy-up.
+  A killed mount helper may leave root-owned scratch files.
+* Test the privileged path explicitly on a suitable host with
+  `SCORPIO_TEST_METACOPY=1 python3 -B -m unittest discover -s script -p 'test_build_view.py'`.
+  The test checks allocation upon linking, data copy-up on first write,
+  deletion of inherited files, isolation, reuse and cleanup.
+
 ### Persistent build bases (opt-in)
 
 For trusted repeated builds, create one private directory per project and

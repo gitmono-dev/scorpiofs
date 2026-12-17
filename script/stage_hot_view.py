@@ -7,6 +7,7 @@ advertised on error. No edits, mounts or privilege changes are made for callers.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -48,20 +49,37 @@ def blob_id(algorithm, data):
     return h.hexdigest()
 
 
-def checked_file(source, name, maximum, reserve=None):
+def _parts(name):
     parts = name.split("/")
     if any(p in ("", ".", "..", ".git") for p in parts):
         raise ValueError("unsafe component")
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    return parts
+
+
+@contextmanager
+def _parent_fd(source, parts):
+    # O_PATH pins the directory for openat without asking a FUSE server
+    # to open/release every ancestor as a readable directory.
+    flags = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
     directory = os.open(source, flags)
     try:
-        for part in parts[:-1]:
+        for part in parts:
             child = os.open(part, flags, dir_fd=directory)
             os.close(directory)
             directory = child
-        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        yield directory
     finally:
         os.close(directory)
+
+
+def checked_file(source, name, maximum, reserve=None):
+    parts = _parts(name)
+    with _parent_fd(source, parts[:-1]) as parent:
+        return _read_at(parent, parts[-1], maximum, reserve)
+
+
+def _read_at(parent, leaf, maximum, reserve):
+    fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
     with os.fdopen(fd, "rb") as stream:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > maximum:
@@ -109,28 +127,43 @@ def stage(source, repo, tree, files, parent, forks=0, budget=128 << 20, *, jobs=
                     raise ValueError("aggregate input byte budget exceeded")
                 total += size
 
-        def copy_one(name):
+        # Keep a bounded number of sibling files per job. In a wide
+        # directory several readers can still fetch objects concurrently.
+        groups = {}
+        for name in names:
             if name not in rows:
                 raise ValueError(f"not a regular tracked input: {name!r}")
-            mode, expected = rows[name]
-            st, data = checked_file(source, name, budget, reserve)
-            if bool(st.st_mode & 0o111) != bool(mode & 0o111) or blob_id(algo, data) != expected:
-                raise ValueError(f"source differs from Git: {name!r}")
-            dest = hot / name
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            with dest.open("xb") as f:
-                f.write(data)
-            dest.chmod(mode)
-            if dest.read_bytes() != data:
-                raise ValueError("destination differs from verified source")
-            return name, st.st_mtime_ns
+            parts = _parts(name)
+            groups.setdefault(tuple(parts[:-1]), []).append(name)
+        chunks = [(parts, items[i:i + 16]) for parts, items in groups.items()
+                  for i in range(0, len(items), 16)]
+
+        def copy_chunk(chunk):
+            parts, items = chunk
+            stamps = []
+            with _parent_fd(source, parts) as parent_fd:
+                hot.joinpath(*parts).mkdir(parents=True, exist_ok=True)
+                for name in items:
+                    mode, expected = rows[name]
+                    st, data = _read_at(parent_fd, name.rsplit("/", 1)[-1], budget, reserve)
+                    if (bool(st.st_mode & 0o111) != bool(mode & 0o111)
+                            or blob_id(algo, data) != expected):
+                        raise ValueError(f"source differs from Git: {name!r}")
+                    dest = hot / name
+                    with dest.open("xb") as f:
+                        f.write(data)
+                    dest.chmod(mode)
+                    if dest.read_bytes() != data:
+                        raise ValueError("destination differs from verified source")
+                    stamps.append((name, st.st_mtime_ns))
+            return stamps
 
         if jobs == 1:
-            stamps = list(map(copy_one, names))
+            stamps = [item for chunk in chunks for item in copy_chunk(chunk)]
         else:
             # Join even on failure before removing or publishing the tree.
             with ThreadPoolExecutor(max_workers=jobs) as pool:
-                stamps = list(pool.map(copy_one, names))
+                stamps = [item for group in pool.map(copy_chunk, chunks) for item in group]
 
         def restore(view):
             for name, ns in stamps:

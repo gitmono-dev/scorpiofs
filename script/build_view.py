@@ -29,11 +29,17 @@ mode=$3
 inputs=$4
 active=$5
 base=$6
+merged=$7
 if [ "$active" != "$1" ]; then
-    /usr/bin/mount -in --bind "$1" "$active"
+    # A child namespace may not omit the inherited, locked overlay.
+    if [ "$merged" = - ]; then
+        /usr/bin/mount -in --bind "$1" "$active"
+    else
+        /usr/bin/mount -in --rbind "$1" "$active"
+    fi
 fi
 cd "$active"
-shift 6
+shift 7
 bind_ro() {
     /usr/bin/mount -in --bind "$1" "$2"
     /usr/bin/mount -in -o remount,bind,ro "$2"
@@ -57,7 +63,11 @@ else
             bind_ro "$base" "$base"
         fi
         bind_ro "$base" base
-        overlay base out
+        if [ "$merged" = - ]; then
+            overlay base out
+        else
+            /usr/bin/mount -in --bind "$merged" view/out
+        fi
     else
         /usr/bin/mount -in --bind "$part/out" view/out
     fi
@@ -206,16 +216,26 @@ def batch(args, root, stack):
             env.update(CARGO_HOME=str(active / "view/cargo"),
                        CARGO_TARGET_DIR=str(active / "view/out"))
 
+    metacopy = args.metacopy and mode == "shared"
+
     def launch(index):
         part = root / index
         for name in ("out", "out-work", "src", "src-work", "cargo"):
             (part / name).mkdir(parents=True)
-        child = subprocess.run([
+        use_meta = metacopy and index != "producer"
+        merged = part / "merged" if use_meta else "-"
+        argv = [
             "/usr/bin/unshare", "--map-current-user", "--mount", "--keep-caps",
             "--propagation", "private", "/bin/sh", "-c", _MOUNT, "build-view",
-            root, index, mode, inputs, active, base, sys.executable, "-I", "-B", Path(__file__).resolve(),
+            root, index, mode, inputs, active, base, merged,
+            sys.executable, "-I", "-B", Path(__file__).resolve(),
             "--worker", index, args.artifact, args.after, *args.command,
-        ], env=env, stdout=sys.stderr)
+        ]
+        if use_meta:
+            from build_metacopy import run
+            child = run(part, base, argv, env)
+        else:
+            child = subprocess.run(argv, env=env, stdout=sys.stderr)
         if child.returncode:
             raise RuntimeError(f"build view {index} exited with status {child.returncode}")
 
@@ -253,6 +273,7 @@ def batch(args, root, stack):
     size = int(usage.splitlines()[-1].split()[0])
     base_bytes = int(usage.splitlines()[-2].split()[0]) if base_hash else 0
     return dict(tree=args.tree, files=hot["files"], workspaces=args.workspaces,
+                metacopy=metacopy,
                 cache_status=cache.status if cache else "disabled",
                 cache_key=cache.key if cache else None,
                 cache_wait_s=cache.wait_s if cache else 0.0,
@@ -285,6 +306,8 @@ def main():
     strategy.add_argument("--independent", action="store_const", dest="strategy",
                           const="independent", help="alias for --strategy independent")
     p.set_defaults(strategy="shared")
+    p.add_argument("--metacopy", action="store_true",
+                   help="opt in to private sudo -n mounts for shared outputs on trusted Linux hosts")
     p.add_argument("--base-cache", type=Path, help="existing private persistent base directory")
     p.add_argument("--cache-scope", help="trusted project and external dependency identity")
     p.add_argument("--history-dir", type=Path, help="existing private directory for timings")
