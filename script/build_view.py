@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run a trusted offline build once, then fork disposable Linux build views.
 
-One invocation = one batch. No reuse between batches or authority domains.
+An optional private cache reuses verified bases across trusted batches.
 The controller supplies the authorized Git input list and a fixed toolchain.
 This is not a sandbox for untrusted commands. See script/README.md.
 """
@@ -24,11 +24,16 @@ import time
 # mount namespace. Never evaluate the build command as shell text.
 _MOUNT = r"""
 set -eu
-cd "$1"
 part=$2
 mode=$3
 inputs=$4
-shift 4
+active=$5
+base=$6
+if [ "$active" != "$1" ]; then
+    /usr/bin/mount -in --bind "$1" "$active"
+fi
+cd "$active"
+shift 6
 bind_ro() {
     /usr/bin/mount -in --bind "$1" "$2"
     /usr/bin/mount -in -o remount,bind,ro "$2"
@@ -48,7 +53,10 @@ if [ "$part" = producer ]; then
 else
     overlay inputs src
     if [ "$mode" = shared ]; then
-        bind_ro base base
+        if [ "$base" != "$PWD/base" ]; then
+            bind_ro "$base" "$base"
+        fi
+        bind_ro "$base" base
         overlay base out
     else
         /usr/bin/mount -in --bind "$part/out" view/out
@@ -181,6 +189,23 @@ def batch(args, root, stack):
     for name in ("CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR", "SCORPIO_VIEW_INDEX"):
         env.pop(name, None)
 
+    active = root
+    base = root / "base"
+    cache = None
+    if args.base_cache is not None and args.strategy != "independent":
+        from build_cache import BaseCache
+
+        cache = BaseCache(args, names, tools, env, inputs, digest)
+        if mode == "independent" and cache.available():
+            mode = choice = "shared"
+            reason = "cached_base"
+        if mode == "shared":
+            active = cache.active
+            base = cache.output
+            (root / "base").mkdir()
+            env.update(CARGO_HOME=str(active / "view/cargo"),
+                       CARGO_TARGET_DIR=str(active / "view/out"))
+
     def launch(index):
         part = root / index
         for name in ("out", "out-work", "src", "src-work", "cargo"):
@@ -188,38 +213,50 @@ def batch(args, root, stack):
         child = subprocess.run([
             "/usr/bin/unshare", "--map-current-user", "--mount", "--keep-caps",
             "--propagation", "private", "/bin/sh", "-c", _MOUNT, "build-view",
-            root, index, mode, inputs, sys.executable, "-I", "-B", Path(__file__).resolve(),
+            root, index, mode, inputs, active, base, sys.executable, "-I", "-B", Path(__file__).resolve(),
             "--worker", index, args.artifact, args.after, *args.command,
         ], env=env, stdout=sys.stderr)
         if child.returncode:
             raise RuntimeError(f"build view {index} exited with status {child.returncode}")
 
-    base_hash = None
-    if mode == "shared":
+    def produce():
         launch("producer")
         output = root / "producer/out"
-        base_hash = seal(output, args.artifact)
+        fingerprint = seal(output, args.artifact)
         if tools != fingerprints():
             raise ValueError("tool changed during producer build")
-        # One producer, one freshly allocated private parent. Never replace a
-        # published generation. Readers do not start until the rename returns.
-        output.rename(root / "base")
+        return output, fingerprint
+
+    base_hash = None
+    if mode == "shared":
+        if cache is None:
+            output, base_hash = produce()
+            output.rename(base)
+        else:
+            base_hash = cache.acquire(produce, seal)
+            if tools != fingerprints():
+                raise ValueError("tool changed while acquiring build base")
     ready = time.monotonic()
     with ThreadPoolExecutor(max_workers=args.workspaces) as pool:
         list(pool.map(launch, map(str, range(args.workspaces))))
     if tools != fingerprints():
         raise ValueError("tool changed during consumer build")
-    if base_hash is not None and seal(root / "base", args.artifact) != base_hash:
+    if base_hash is not None and seal(base, args.artifact) != base_hash:
         raise ValueError("shared output changed")
     done = time.monotonic()
     # Count physical output blocks once per batch (including hard links once).
     outputs = [root / str(i) / "out" for i in range(args.workspaces)]
     if base_hash is not None:
-        outputs.append(root / "base")
+        outputs.append(base)
     usage = subprocess.check_output(["/usr/bin/du", "-sxc", "-B1", *outputs],
                                     env=dict(os.environ, LC_ALL="C"))
     size = int(usage.splitlines()[-1].split()[0])
+    base_bytes = int(usage.splitlines()[-2].split()[0]) if base_hash else 0
     return dict(tree=args.tree, files=hot["files"], workspaces=args.workspaces,
+                cache_status=cache.status if cache else "disabled",
+                cache_key=cache.key if cache else None,
+                cache_wait_s=cache.wait_s if cache else 0.0,
+                base_bytes=base_bytes, private_bytes=size - base_bytes,
                 strategy=choice, requested_strategy=args.strategy, decision=reason,
                 fallback=fallback, logical_bytes=hot["logical_bytes"], policy_key=key,
                 history_status=history_status, observations=stats,
@@ -248,6 +285,8 @@ def main():
     strategy.add_argument("--independent", action="store_const", dest="strategy",
                           const="independent", help="alias for --strategy independent")
     p.set_defaults(strategy="shared")
+    p.add_argument("--base-cache", type=Path, help="existing private persistent base directory")
+    p.add_argument("--cache-scope", help="trusted project and external dependency identity")
     p.add_argument("--history-dir", type=Path, help="existing private directory for timings")
     p.add_argument("--casfs-parent", type=Path, help="existing private CASFS staging directory")
     p.add_argument("command", nargs=argparse.REMAINDER)
@@ -262,6 +301,17 @@ def main():
         p.error("invalid command, user, count, mount path or artifact")
     if args.strategy == "shared-casfs" and args.casfs_parent is None:
         p.error("shared-casfs needs --casfs-parent")
+    if (args.base_cache is not None) != bool(args.cache_scope):
+        p.error("provide both --base-cache and a nonempty --cache-scope")
+    if args.base_cache is not None:
+        from build_policy import private_dir
+
+        private_dir(args.base_cache)
+        args.base_cache = args.base_cache.resolve(strict=True)
+        if (args.base_cache.is_relative_to(args.source.resolve(strict=True))
+                or any(c in str(args.base_cache) for c in ",:\\\n")
+                or args.base_cache.stat().st_dev != parent.stat().st_dev):
+            p.error("base cache must be outside source on the same filesystem as --parent")
     if args.history_dir is not None:
         if args.history_dir.resolve().is_relative_to(args.source.resolve(strict=True)):
             p.error("--history-dir must be outside the source")
@@ -269,6 +319,9 @@ def main():
         scratch = stack.enter_context(tempfile.TemporaryDirectory(
             prefix="scorpio-batch-", dir=parent))
         result = batch(args, Path(scratch), stack)
+    if result["cache_status"] == "hit" and result["history_status"] == "read":
+        # A warm base is not a sample of the cost of producing a new one.
+        result["history_status"] = "skipped_hit"
     if result["history_status"] == "read":
         try:
             record(args.history_dir, result)

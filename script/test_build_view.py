@@ -162,3 +162,158 @@ class BatchTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("tool changed", result.stderr)
         self.assertFalse((self.root / "0").exists())
+
+    def cache_run(self, *flags, scope="test-v1", command="normal", count=2,
+                  src=None, env=None, tree=None):
+        command_line = [sys.executable, str(self.root / "driver.py"), str(self.root)]
+        return subprocess.run([
+            sys.executable, "-B", Path(__file__).with_name("build_view.py"),
+            "--source", src or self.src, "--repo", self.src, "--tree", tree or self.tree,
+            "--paths", self.root / "paths", "--parent", self.root,
+            "--tool", self.root / "tool", "--artifact", "bin", "--workspaces", str(count),
+            "--after", shlex.join(command_line + ["after"]),
+            "--base-cache", self.root / "cache", "--cache-scope", scope,
+            *flags, "--", *command_line, "build", command,
+        ], text=True, capture_output=True, timeout=40, env=env)
+
+    def cached(self, *args, **kwargs):
+        result = self.cache_run(*args, **kwargs)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_persistent_across_checkouts_and_widths(self):
+        (self.root / "cache").mkdir(mode=0o700)
+        first = self.cached()
+        self.assertEqual(first["cache_status"], "published")
+        cwd = (self.root / "0").read_text()
+        other = self.root / "checkout"
+        shutil.copytree(self.src, other)
+        os.utime(other / "input", (1300000000, 1300000000))
+        second = self.cached("--strategy", "auto", src=other, count=1)
+        self.assertEqual((second["decision"], second["cache_status"]), ("cached_base", "hit"))
+        self.assertEqual(first["cache_key"], second["cache_key"])
+        self.assertEqual(first["base_sha256"], second["base_sha256"])
+        self.assertEqual((self.root / "0").read_text(), cwd)
+        self.assertEqual(second["output_bytes"], second["base_bytes"] + second["private_bytes"])
+        self.assertEqual((self.root / "cold").read_text(), "built\n")
+        self.assertEqual((other / "input").stat().st_mtime, 1300000000)
+        (other / "input").write_bytes(b"evil")
+        self.assertNotEqual(self.cache_run(src=other).returncode, 0)
+        self.assertEqual(self.cached("--independent")["cache_status"], "disabled")
+
+    def test_concurrent_cold_fill(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        (self.root / "cache").mkdir(mode=0o700)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            runs = list(pool.map(lambda _: self.cached(), range(3)))
+        self.assertEqual(sorted(x["cache_status"] for x in runs), ["hit", "hit", "published"])
+        self.assertEqual(len({x["base_sha256"] for x in runs}), 1)
+        self.assertEqual((self.root / "cold").read_text(), "built\n")
+
+    def test_cache_identity(self):
+        (self.root / "cache").mkdir(mode=0o700)
+        first = self.cached()
+        variants = [self.cached(scope="other"), self.cached(command="new-command"),
+                    self.cached(env=dict(os.environ, RUSTFLAGS="-C opt-level=1"))]
+        (self.src / "extra").write_bytes(b"extra")
+        self.git("add", "extra")
+        tree = self.git("write-tree").strip()
+        variants.append(self.cached(tree=tree))
+        (self.root / "paths").write_text("input\nextra\n")
+        variants.append(self.cached(tree=tree))
+        (self.root / "paths").write_text("input\n")
+        (self.root / "tool").write_bytes(b"new-tool")
+        variants.append(self.cached())
+        self.assertTrue(all(r["cache_status"] == "published" for r in variants))
+        self.assertEqual(len({r["cache_key"] for r in [first, *variants]}), 7)
+
+    def test_cache_fail_closed(self):
+        cache = self.root / "cache"
+        cache.mkdir(mode=0o700)
+        for mode in ("fail", "drift"):
+            self.assertNotEqual(self.cache_run(command=mode).returncode, 0)
+            self.assertFalse(any(cache.glob("*/generation")))
+        result = self.cached()
+        folder = cache / result["cache_key"] / "generation"
+        path = folder / "base/bin"
+        st = path.stat()
+        path.write_bytes(b"tampered")
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.assertNotEqual(self.cache_run().returncode, 0)
+        (folder / "manifest.json").write_text("{}")
+        self.assertNotEqual(self.cache_run().returncode, 0)
+        cache.chmod(0o755)
+        self.assertNotEqual(self.cache_run().returncode, 0)
+
+    def test_cache_slot_symlink_rejected(self):
+        cache = self.root / "cache"
+        cache.mkdir(mode=0o700)
+        result = self.cached()
+        slot = cache / result["cache_key"]
+        slot.rename(cache / "other")
+        slot.symlink_to("other", target_is_directory=True)
+        self.assertNotEqual(self.cache_run().returncode, 0)
+
+    def test_warm_cost_does_not_train_cold_policy(self):
+        (self.root / "cache").mkdir(mode=0o700)
+        history = self.root / "history"
+        history.mkdir(mode=0o700)
+        first = self.cached("--history-dir", history)
+        path = history / (first["policy_key"] + ".json")
+        original = path.read_bytes()
+        second = self.cached("--history-dir", history)
+        self.assertEqual(second["history_status"], "skipped_hit")
+        self.assertEqual(path.read_bytes(), original)
+
+    @unittest.skipUnless(shutil.which("cargo") and shutil.which("rustc"), "needs Rust")
+    def test_cargo_reopens_fresh_in_another_git_worktree(self):
+        cache = self.root / "cache"
+        cache.mkdir(mode=0o700)
+        (self.src / "Cargo.toml").write_text(
+            '[package]\nname="probe"\nversion="0.1.0"\nedition="2021"\n')
+        (self.src / "src").mkdir()
+        (self.src / "src/main.rs").write_text('fn main() { println!("base"); }\n')
+        subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=self.src, check=True)
+        self.git("add", "Cargo.toml", "Cargo.lock", "src/main.rs")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "-c", "commit.gpgSign=false", "commit", "-qm", "fixture")
+        self.tree = self.git("rev-parse", "HEAD^{tree}").strip()
+        (self.root / "paths").write_text("Cargo.toml\nCargo.lock\nsrc/main.rs\n")
+        hook = self.root / "edit.py"
+        hook.write_text("""
+import os
+from pathlib import Path
+import subprocess
+
+tool = Path(os.environ["CARGO_TARGET_DIR"]) / "debug/probe"
+assert subprocess.check_output([tool]).strip() == b"base"
+for i in range(3):
+    text = os.environ["SCORPIO_VIEW_INDEX"] + "-" + str(i)
+    Path("src/main.rs").write_text('fn main() { println!("' + text + '"); }')
+    subprocess.run(["cargo", "build", "--offline", "--locked", "-q"], check=True)
+    assert subprocess.check_output([tool]).decode().strip() == text
+""")
+
+        def build(src, n):
+            result = subprocess.run([
+                sys.executable, "-B", Path(__file__).with_name("build_view.py"),
+                "--source", src, "--repo", self.src, "--tree", self.tree,
+                "--paths", self.root / "paths", "--parent", self.root,
+                "--workspaces", str(n), "--artifact", "debug/probe",
+                "--tool", shutil.which("rustc"), "--tool", shutil.which("cargo"),
+                "--base-cache", cache, "--cache-scope", "probe",
+                "--after", shlex.join([sys.executable, str(hook)]),
+                "--", "cargo", "build", "--locked", "--offline", "--message-format=json",
+            ], capture_output=True, text=True, timeout=90)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            fresh = [json.loads(line)["fresh"] for line in result.stderr.splitlines()
+                     if line.startswith('{"reason":"compiler-artifact"')]
+            return json.loads(result.stdout)["cache_status"], fresh
+
+        self.assertEqual(build(self.src, 1), ("published", [False, True]))
+        checkout = self.root / "new-worktree"
+        self.git("worktree", "add", "-q", "--detach", str(checkout), "HEAD")
+        self.assertEqual(build(checkout, 2), ("hit", [True, True]))
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertEqual(self.git("-C", str(checkout), "status", "--porcelain"), "")

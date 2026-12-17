@@ -60,9 +60,8 @@ remain independent.
 `build_view.py` stages a fixed set of authorized regular files with
 `stage_hot_view.py`, runs one producer, then starts N isolated views of the
 same paths. Each consumer runs the build command again so Cargo can check
-freshness. An optional driver can make repeated edits in that view. The
-state is intentionally disposable. This neither edits the source mount
-nor exports changes to the user's workspace.
+freshness. An optional driver can make repeated edits in that view.
+By default, all build state is disposable. Edits stay inside the view.
 
 Run as an ordinary user with Python 3.11+, Git, util-linux, GNU du, and a
 kernel allowing unprivileged user namespaces and OverlayFS with userxattr.
@@ -108,7 +107,7 @@ output is a single JSON result. Build and driver output goes to stderr.
   links and overlay metadata. A same-filesystem rename precedes fan-out.
   Consumers bind the lower read-only, write to separate upper directories,
   and drop namespace capabilities before invoking the recipe.
-* No persistent artifact keys, leases, cross-batch cache or GC. Failed batches emit
+* Without a base cache, all outputs are temporary. Failed batches emit
   no success result. A fresh run never discovers a crashed run's scratch
   directory. A forced kill may leave scratch data. Cleanup is local to the
   run on normal exit.
@@ -124,6 +123,65 @@ output is a single JSON result. Build and driver output goes to stderr.
 
 Run `python3 -B -m unittest discover -s script -p 'test_*view.py'`.
 
+### Persistent build bases (opt-in)
+
+For trusted repeated builds, create one private directory per project and
+authorization domain, on the same local filesystem as `--parent` and outside
+the source. Use the same directory and scope across invocations. For example,
+after setting the variables in the example above, run this with two different
+checkouts of the same tree and the same shell environment.
+
+```sh
+cache=$(mktemp -d "$tmp/bases.XXXXXXXX")
+build_views() {
+  python3 -B script/build_view.py --repo "$repo" --tree "$tree" --source "$1" \
+    --parent "$tmp" --paths "$tmp/paths" --workspaces "$2" --artifact debug/probe \
+    --tool "$(rustup which rustc)" --tool "$(rustup which cargo)" \
+    --base-cache "$cache" --cache-scope probe-linux-v1 --strategy "$3" \
+    -- cargo build --offline --locked
+}
+build_views "$src" 4 shared
+git -C "$repo" worktree add --detach "$tmp/second" HEAD
+build_views "$tmp/second" 1 auto
+```
+
+* Use an existing directory owned by the invoking user, mode 0700. Provide
+  `--cache-scope` as a non-secret identifier for the project, access boundary
+  and version of external build inputs. Change it when any otherwise
+  untracked dependency, system library, compiler configuration, host feature
+  or permission changes. Pin every external recipe, tool and configuration
+  file with `--tool`. Builds must be reproducible from these fixed inputs.
+  The full inherited build environment is hashed conservatively, except for
+  paths set by the controller. Use a stable, minimal environment. Only
+  trusted builds by a single user are supported. The cache is not a sandbox.
+* Every run stages and verifies all current source inputs first. The key
+  covers the Git tree, exact selected paths, file modes, SHA-256 content,
+  artifact, producer argv, tool paths and digests, scope and host identity.
+  Workspace count and the consumer-only `--after` hook do not change it.
+  Source and build paths remain stable across invocations via private bind
+  mounts. On a hit the controller restores the original source times on the
+  freshly validated projection only. It never rewrites Cargo fingerprints.
+* Per-key locking serializes cold producers. A successful producer publishes
+  a sealed base plus its manifest by same-filesystem directory rename.
+  Consumers use read-only lowers and private upper directories. Every hit
+  verifies the manifest and rehashes the base before use. Each batch checks
+  it again after all consumers finish. A corrupt generation is an error.
+  A failed producer publishes nothing. Failed consumer edits never enter
+  the base. A forced kill can leave unreferenced staging files.
+* With the cache enabled, `--strategy auto` prefers a matching base even for
+  one consumer. On a miss normal cold selection still applies. Use
+  `--strategy shared` to seed a new base explicitly. `--independent` bypasses
+  reuse. Warm timings are excluded from cold strategy training. There is no
+  automatic eviction. Keep the cache private and quiesce all users before
+  moving or removing an obsolete or corrupt generation.
+* The JSON fields `cache_status` (disabled, unused, published or hit),
+  `cache_key`, `cache_wait_s`, `base_bytes` and `private_bytes` distinguish
+  the one persistent output from all per-view output blocks.
+  `output_bytes = base_bytes + private_bytes` within a batch. Count each
+  key only once across batches. The manifest and empty mountpoint add
+  a small amount of disk space. Only the clean base persists. New views
+  never inherit previous worktree edits or their private incremental files.
+
 ### Adaptive build selection
 
 Pass `--strategy auto` before the command separator. Omitting the option
@@ -132,7 +190,7 @@ keeps the original shared-base behavior. Explicit `--strategy independent`
 pin the strategy for a batch. Selection never runs a second build to
 collect a comparison.
 
-* One workspace always uses an independent output in auto mode. Without
+* With no matching cached base, one workspace uses an independent output. Without
   comparable timings, use shared output only for at least four views,
   128 distinct verified inputs and 4 MiB of verified input bytes. These
   conservative starting points are provisional. Repository size alone
