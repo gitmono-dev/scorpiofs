@@ -333,3 +333,9 @@ collect a comparison.
   cleanup. Missing or invalid telemetry cannot bypass any build check.
   Concurrent updates are atomic and best effort. Busy writers may skip
   a sample. History files for old keys are not automatically deleted.
+
+## Updating persistent worktrees and running Buck2
+
+See [Versioned build worktrees](../docs/worktree-update.md) for the opt-in
+`update_worktrees.py` controller, the same-scope source and Upper contract,
+cross-revision producer reuse, Buck2 consumer and local Orion2 smoke.
