@@ -10,6 +10,8 @@ use super::{SnapshotError, SnapshotErrorCode};
 #[non_exhaustive]
 pub enum CanonicalSnapshotErrorCode {
     PathNotFound,
+    /// Deployed Mega2 response to a fixed view that cannot be resolved.
+    ViewNotFound,
     NotDirectory,
     NotFile,
     SymlinkTraversal,
@@ -45,6 +47,7 @@ impl CanonicalSnapshotErrorCode {
     fn from_wire(code: &str) -> Option<Self> {
         Some(match code {
             "PATH_NOT_FOUND" => Self::PathNotFound,
+            "VIEW_NOT_FOUND" => Self::ViewNotFound,
             "NOT_DIRECTORY" => Self::NotDirectory,
             "NOT_FILE" => Self::NotFile,
             "SYMLINK_TRAVERSAL" => Self::SymlinkTraversal,
@@ -112,6 +115,9 @@ impl CanonicalSnapshotError {
             return Err(invalid());
         }
         let code = CanonicalSnapshotErrorCode::from_wire(&error.code).ok_or_else(invalid)?;
+        if code == CanonicalSnapshotErrorCode::ViewNotFound && error.retryable {
+            return Err(invalid());
+        }
         Ok(Self {
             code,
             message: error.message,
