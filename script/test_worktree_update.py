@@ -91,6 +91,61 @@ class Integration(unittest.TestCase):
             return json.loads(result.stdout)
         return result.stderr
 
+    @unittest.skipUnless(Path("/dev/shm").is_dir(), "requires tmpfs")
+    def test_tmpfs_upper_keeps_persistent_state_on_disk(self):
+        with tempfile.TemporaryDirectory(dir="/dev/shm") as folder:
+            flags = ["--tmpfs-upper", folder]
+            event = self.invoke("Path('new').write_text(i); Path('delete').unlink()", extra=flags)
+            self.assertIn("tmpfs", event)
+            self.assertEqual(event["private_paths"], 4)
+            self.assertFalse(list(Path(folder).iterdir()))
+            self.file.write_text("changed upstream")
+            self.update_tree()
+            self.invoke("assert Path('new').read_text()==i and not Path('delete').exists(); "
+                        "assert Path('a').read_text()=='changed upstream'", extra=flags)
+            before = (self.state / "current").read_bytes()
+            self.invoke("raise RuntimeError('stop')", 1, flags)
+            self.assertEqual((self.state / "current").read_bytes(), before)
+            self.assertFalse(list(Path(folder).iterdir()))
+
+    @unittest.skipUnless(os.environ.get("SCORPIO_TEST_TINY_TMPFS") == "1",
+                         "opt in with noninteractive sudo for one private 4 MiB tmpfs")
+    def test_tmpfs_full_preserves_generation_and_cleans_scratch(self):
+        self.invoke()
+        old = (self.state / "current").read_bytes()
+        folder = self.dir / "tiny"
+        folder.mkdir(mode=0o700)
+        runner = r"""
+set -eu
+/usr/bin/mount -in -t tmpfs -o "size=4M,nr_inodes=512,nosuid,nodev,mode=0700,uid=$2,gid=$3" tmpfs "$1"
+pool=$1
+trap '/usr/bin/umount -in "$pool"' EXIT
+uid=$2
+gid=$3
+shift 3
+status=0
+/usr/bin/setpriv --reuid="$uid" --regid="$gid" --init-groups --reset-env \
+    --no-new-privs --bounding-set=-all -- "$@" || status=$?
+[ -z "$(/usr/bin/ls -A "$pool")" ] || exit 91
+exit "$status"
+"""
+        result = subprocess.run([
+            "/usr/bin/sudo", "-n", "--", "/usr/bin/unshare", "--mount", "--propagation", "private",
+            "/bin/sh", "-c", runner, "tmpfs-test", folder, str(os.getuid()), str(os.getgid()),
+            sys.executable, "-B", Path(__file__).with_name("update_worktrees.py"),
+            "--repo", self.src, "--tree", self.tree, "--state", self.state, "--source", self.src,
+            "--paths", self.paths, "--scope", "test", "--workspaces", "2", "--tmpfs-upper", folder,
+            "--", sys.executable, "-B", "-c",
+            "from pathlib import Path; Path('too-large').write_bytes(b'x' * (8 << 20))"
+        ], capture_output=True, text=True, timeout=40)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Errno 28", result.stderr)
+        self.assertEqual((self.state / "current").read_bytes(), old)
+        self.assertFalse(list(self.state.glob(".work-*")))
+        self.assertFalse(list(self.state.glob(".pending-*")))
+        self.assertFalse(os.path.ismount(folder))
+        self.invoke("assert not Path('too-large').exists()")
+
     def test_change_reuse_whiteout_and_atomic_conflict(self):
         result = self.invoke(
             "Path('a').write_text(i+'\\ntwo\\nthree\\nfour\\n'); "

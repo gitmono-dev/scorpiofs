@@ -236,6 +236,13 @@ build_views "$tmp/second" 1 auto
   a small amount of disk space. By default, only the clean base persists.
   New views can opt in to private compiler state as described below.
 
+### Optional tmpfs uppers
+
+Pass `--tmpfs-upper DIR` to `build_view.py` or `update_worktrees.py` to
+place consumer source and output uppers, workdirs and Cargo homes in a
+private directory on tmpfs. The producer and verified base stay on their
+original filesystem. See [pool setup and limits](../docs/tmpfs-upper.md).
+
 ### Private rustc incremental layers
 
 For trusted local builds, add these options to a two-workspace invocation of
@@ -248,9 +255,10 @@ For trusted local builds, add these options to a two-workspace invocation of
   --incremental-dir x86_64-unknown-linux-gnu/stage1-rustc/x86_64-unknown-linux-gnu/release/incremental
 ```
 
-* Use an existing private mode-0700 directory on the same local filesystem
-  as scratch. Keep it separate from the source, shared build cache and action
-  cache. Never give untrusted workers the same UID or access to this directory.
+* Use an existing private mode-0700 directory on the same mount as the
+  consumer upper. With tmpfs the deltas last only until unmount or reboot.
+  Keep it separate from the source, shared build cache and action cache.
+  Never give untrusted workers the same UID or access to this directory.
   Each workspace ID must be unique in the batch. Use stable, authorized IDs,
   one per slot. The update controller still tracks source patches by slot.
   Keep the ID order fixed for that source series. The independent build view

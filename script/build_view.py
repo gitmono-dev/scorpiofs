@@ -26,6 +26,7 @@ import time
 # mount namespace. Never evaluate the build command as shell text.
 _MOUNT = r"""
 set -eu
+producer=$1/producer
 part=$2
 mode=$3
 inputs=$4
@@ -48,14 +49,14 @@ bind_ro() {
 }
 overlay() {
     /usr/bin/mount -in -t overlay overlay -o \
-        "lowerdir=$PWD/$1,upperdir=$PWD/$part/$2,workdir=$PWD/$part/$2-work,userxattr,index=off" \
+        "lowerdir=$PWD/$1,upperdir=$part/$2,workdir=$part/$2-work,userxattr,index=off" \
         "view/$2"
 }
 if [ "$inputs" != "$PWD/inputs" ]; then
     bind_ro "$inputs" "$inputs"
 fi
 bind_ro "$inputs" inputs
-if [ "$part" = producer ]; then
+if [ "$part" = "$producer" ]; then
     bind_ro inputs view/src
     /usr/bin/mount -in --bind producer/out view/out
 else
@@ -252,6 +253,7 @@ def batch(args, root, stack):
     from build_policy import choose, cold_start, read_history, summarize, workload_key
     from stage_hot_view import stage
     from private_layers import lease
+    import upper_storage
 
     started = time.monotonic()
     for name in ("view/src", "view/out", "view/cargo"):
@@ -340,8 +342,10 @@ def batch(args, root, stack):
 
     metacopy = args.metacopy and mode == "shared"
 
+    consumer_root = stack.enter_context(upper_storage.consumers(args, root))
+
     def launch(index, batch_id="-"):
-        part = root / index
+        part = (root if index == "producer" else consumer_root) / index
         for name in ("out", "out-work", "src", "src-work", "cargo"):
             (part / name).mkdir(parents=True, exist_ok=True)
         use_meta = metacopy and index != "producer"
@@ -349,7 +353,7 @@ def batch(args, root, stack):
         argv = [
             "/usr/bin/unshare", "--map-current-user", "--mount", "--keep-caps",
             "--propagation", "private", "/bin/sh", "-c", _MOUNT, "build-view",
-            root, index, mode, inputs, active, base, merged,
+            root, part, mode, inputs, active, base, merged,
             sys.executable, "-I", "-B", Path(__file__).resolve(),
             "--worker", index, batch_id, args.artifact, args.after, *args.command,
         ]
@@ -389,7 +393,10 @@ def batch(args, root, stack):
         start = time.monotonic()
         batch_id = str(number) if args.batches > 1 else "-"
         binding = [cache.key if cache else None, base_hash]
-        with lease(args, root, base, binding) as layers:
+        storage = {}
+        if args.tmpfs_upper:
+            storage["tmpfs"] = upper_storage.check_space(args, consumer_root)
+        with lease(args, consumer_root, base, binding) as layers:
             with ThreadPoolExecutor(max_workers=args.workspaces) as pool:
                 list(pool.map(launch, indices, [batch_id] * len(indices)))
             finished = time.monotonic()
@@ -400,7 +407,7 @@ def batch(args, root, stack):
             done = time.monotonic()
             # Sample allocated blocks before releasing private output. Never add
             # the same base twice, even when aggregating many batches.
-            outputs = [root / index / "out" for index in indices]
+            outputs = [consumer_root / index / "out" for index in indices]
             if base_hash is not None:
                 outputs.append(base)
             usage = subprocess.check_output(["/usr/bin/du", "-sxc", "-B1", *outputs],
@@ -410,10 +417,10 @@ def batch(args, root, stack):
         if number + 1 < args.batches:
             # Every mount namespace has exited. Move entire consumer trees
             # into TemporaryDirectory for its mode-000 workdir cleanup.
-            with tempfile.TemporaryDirectory(dir=root) as trash:
+            with tempfile.TemporaryDirectory(dir=consumer_root) as trash:
                 for index in indices:
-                    (root / index).rename(Path(trash) / index)
-        samples.append(dict(batch=number, layers=layers, consumers_s=finished - start,
+                    (consumer_root / index).rename(Path(trash) / index)
+        samples.append(dict(batch=number, layers=layers, **storage, consumers_s=finished - start,
                             verify_s=done - finished, private_bytes=size - base_bytes,
                             output_bytes=size, sample_cleanup_s=time.monotonic() - done))
     return dict(tree=args.tree, files=hot["files"], workspaces=args.workspaces,

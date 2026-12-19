@@ -33,6 +33,8 @@ def workload_key(args, names, tools):
         identity.append(["batches", args.batches])
     if getattr(args, "metacopy", False):
         identity.append("overlay-metacopy")
+    if getattr(args, "tmpfs_upper", None):
+        identity.append(["tmpfs", args.tmpfs_upper.stat().st_dev])
     return hashlib.sha256(json.dumps(identity, ensure_ascii=True).encode()).hexdigest()
 
 

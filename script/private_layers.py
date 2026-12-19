@@ -10,9 +10,11 @@ import stat
 import tempfile
 
 from build_policy import private_dir
+import upper_storage
 
 
 def options(parser):
+    upper_storage.options(parser)
     parser.add_argument("--private-layers", type=Path, help="existing private local cache")
     parser.add_argument("--workspace-id", action="append", default=[],
                         help="stable private workspace identity in slot order, repeat for each slot")
@@ -22,6 +24,7 @@ def options(parser):
 
 
 def validate(args, parent, base_cache):
+    parent = upper_storage.validate(args, parent, base_cache)
     if args.private_layers is None:
         if args.workspace_id or args.layer_profile or args.incremental_dir:
             raise ValueError("layer options require --private-layers")
@@ -33,7 +36,7 @@ def validate(args, parent, base_cache):
     private_dir(args.private_layers)
     root = args.private_layers.resolve(strict=True)
     if root.stat().st_dev != parent.stat().st_dev:
-        raise ValueError("private layers must be on the scratch filesystem")
+        raise ValueError("private layers must be on the consumer upper filesystem")
     for other in (args.source.resolve(), Path(base_cache).resolve()):
         if root.is_relative_to(other) or other.is_relative_to(root):
             raise ValueError("separate private layers from the source and build base")
@@ -141,7 +144,10 @@ def lease(args, work, base, binding):
                     or seal.read_text() != fingerprint([slot.name, inspect(data)[0]])):
                 raise ValueError("private incremental seal mismatch")
             # Never remount an in-use upper after a controller crash.
-            old = ready.rename(work / ("restored-" + slot.name))
+            # A single controller can restore the same slot in successive
+            # batches. Discard the empty parents and old seal after each lease.
+            scratch = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=work)))
+            old = ready.rename(scratch / "restored")
             upper.mkdir(parents=True, exist_ok=True)
             for path in args.incremental_dir:
                 src = directories(old / "data", path)

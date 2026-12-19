@@ -20,6 +20,7 @@ if __name__ == "__main__" and sys.flags.isolated:
 
 from build_cache import BaseCache
 from build_policy import private_dir
+import upper_storage
 from build_view import _MOUNT, copy_seed, digest, seal
 from worktree_layers import Conflict, apply_patch, capture, project, rebase
 
@@ -44,10 +45,10 @@ def child(index, request):
     subprocess.run(data["command"], check=True)
 
 
-def launch(work, active, lower, base, env, index, cmd, patch, metacopy):
+def launch(work, active, lower, base, env, index, cmd, patch, metacopy, *, consumer_root=None):
     if not cmd:
         return patch
-    part = work / index
+    part = (consumer_root or work) / index
     for name in ("out", "out-work", "cargo", "src", "src-work"):
         (part / name).mkdir(exist_ok=True, parents=True)
     req = part / "job.json"
@@ -56,7 +57,7 @@ def launch(work, active, lower, base, env, index, cmd, patch, metacopy):
     argv = [
         "/usr/bin/unshare", "--map-current-user", "--mount", "--keep-caps",
         "--propagation", "private", "/bin/sh", "-c", _MOUNT, "update-view",
-        work, index, "shared" if base else "independent", lower["lower"], active,
+        work, part, "shared" if base else "independent", lower["lower"], active,
         base or "-", part / "merged" if meta else "-",
         sys.executable, "-I", "-B", Path(__file__).resolve(), "--child", index, req,
     ]
@@ -74,7 +75,7 @@ def disk(*paths):
     return int(subprocess.check_output(["du", "-sxc", "-B1", *paths]).splitlines()[-1].split()[0])
 
 
-def prepare(args, work, old, new, metrics):
+def prepare(args, work, old, new, metrics, consumer_root):
     """Reuse one sealed seed. A rolling producer copy is a disposable accelerator."""
     env = dict(os.environ, CARGO_NET_OFFLINE="true")
     for key in ("CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR",
@@ -170,7 +171,7 @@ def prepare(args, work, old, new, metrics):
         if hashes != [digest(p) for p in tools] or verify(base) != signature:
             raise ValueError("tool or shared output changed during build")
         metrics["base_bytes"] = disk(base)
-        metrics["private_bytes"] = disk(*(work / str(i) / "out" for i in range(args.workspaces)))
+        metrics["private_bytes"] = disk(*(consumer_root / str(i) / "out" for i in range(args.workspaces)))
         if base != origin:
             base.rename(cached)
         return dict(recipe=recipe, key=key, rolling=base != origin, seal=signature, seed_seal=seed_seal)
@@ -179,7 +180,7 @@ def prepare(args, work, old, new, metrics):
     return active, base, env, finish
 
 
-def advance(args, work, pending):
+def advance(args, work, pending, consumer_root):
     pointer = args.state / "current"
     old = None
     if pointer.exists():
@@ -215,17 +216,20 @@ def advance(args, work, pending):
     for name in ("view/src", "view/out", "view/cargo", "inputs", "base"):
         (work / name).mkdir(parents=True)
     t = time.monotonic()
-    active, base, env, finish = prepare(args, work, old, new, metrics)
+    active, base, env, finish = prepare(args, work, old, new, metrics, consumer_root)
     metrics["prepare_s"] = time.monotonic() - t
     t = time.monotonic()
     if base and not args.command:
         raise ValueError("a trusted consumer command is required")
 
     def consume(i):
-        return launch(work, active, new, base, env, str(i), args.command, patches[i], args.metacopy)
+        return launch(work, active, new, base, env, str(i), args.command, patches[i], args.metacopy,
+                      consumer_root=consumer_root)
 
     from private_layers import lease
-    with lease(args, work, base, metrics.pop("layer_binding", None)) as layers:
+    if args.tmpfs_upper:
+        metrics["tmpfs"] = upper_storage.check_space(args, consumer_root)
+    with lease(args, consumer_root, base, metrics.pop("layer_binding", None)) as layers:
         with ThreadPoolExecutor(max_workers=args.workspaces) as pool:
             upper = list(pool.map(consume, range(args.workspaces)))
         metrics["consumers_s"] = time.monotonic() - t
@@ -273,14 +277,17 @@ def main():
             or args.state.is_relative_to(args.source.resolve(strict=True))
             or any(c in str(args.state) for c in ",:\\\n")):
         p.error("use a private safe directory outside source as an ordinary user")
-    private_base = read(args.build)["seed"]["base_cache"] if args.build and args.private_layers else None
+    private_base = None
+    if args.build and (args.private_layers or args.tmpfs_upper):
+        private_base = read(args.build)["seed"]["base_cache"]
     validate(args, args.state, private_base)
     fd = os.open(args.state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         with tempfile.TemporaryDirectory(dir=args.state, prefix=".work-") as work:
             with tempfile.TemporaryDirectory(dir=args.state, prefix=".pending-") as pending:
-                result = advance(args, Path(work), Path(pending))
+                with upper_storage.consumers(args, Path(work)) as consumer_root:
+                    result = advance(args, Path(work), Path(pending), consumer_root)
     finally:
         os.close(fd)
     print(json.dumps(result))

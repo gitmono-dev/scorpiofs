@@ -313,6 +313,72 @@ else:
             self.assertEqual((self.root / str(i)).read_text(), str(os.getuid()))
         self.assertFalse(list(self.root.glob("scorpio-batch-*")))
 
+    def run_tmpfs(self, extra):
+        pool = tempfile.TemporaryDirectory(dir="/dev/shm")
+        self.addCleanup(pool.cleanup)
+        tmp = Path(pool.name)
+        (self.root / "cache").mkdir(mode=0o700)
+        (self.root / "driver.py").write_text(RECIPE + """
+if sys.argv[2] == "after":
+    import subprocess
+    assert subprocess.check_output(["stat", "-f", "-c", "%T", home]).strip() == b"tmpfs"
+    for point in (out, Path.cwd()):
+        opts = subprocess.check_output(["findmnt", "-nro", "FS-OPTIONS", "-T", point], text=True)
+        assert "upperdir=/dev/shm/" in opts and "workdir=/dev/shm/" in opts, opts
+    inc = out / "debug/incremental"
+    inc.mkdir(parents=True, exist_ok=True)
+    state = inc / "previous"
+    (log / ("prev" + index)).write_text(state.read_text() if state.exists() else "cold")
+    state.write_text("private-" + index)
+    if index == "1" and (log / "stop").exists():
+        raise RuntimeError("consumer failed")
+""")
+        layers = tmp / "layers"
+        layers.mkdir(mode=0o700)
+        flags = ["--tmpfs-upper", tmp, "--tmpfs-min-free", "65536",
+                 "--private-layers", layers, "--layer-profile", "test-v1",
+                 "--workspace-id", "red", "--workspace-id", "blue",
+                 "--incremental-dir", "debug/incremental", *extra]
+        cold = self.cached(*flags)
+        self.assertEqual(cold["cache_status"], "published")
+        self.assertEqual((self.root / "prev0").read_text(), "cold")
+        resumed = self.cached(*flags, "--batches", "2")
+        self.assertEqual(resumed["cache_status"], "hit")
+        self.assertEqual(resumed["cache_key"], cold["cache_key"])
+        for sample in resumed["batch_results"]:
+            self.assertEqual(sample["layers"]["restored"], 2)
+            self.assertGreater(sample["tmpfs"]["free_bytes"], 0)
+        for i in ("0", "1"):
+            self.assertEqual((self.root / ("prev" + i)).read_text(), "private-" + i)
+        (self.root / "stop").touch()
+        self.assertNotEqual(self.cache_run(*flags).returncode, 0)
+        self.assertEqual(list(tmp.iterdir()), [layers])
+        self.assertEqual((self.root / "cold").read_text().count("built"), 1)
+        self.assertEqual((self.src / "input").read_bytes(), b"base")
+
+    @unittest.skipUnless(Path("/dev/shm").is_dir(), "requires tmpfs")
+    def test_tmpfs_consumers_with_disk_base(self):
+        self.run_tmpfs([])
+
+    @unittest.skipUnless(os.environ.get("SCORPIO_TEST_METACOPY") == "1", "requires metacopy")
+    def test_tmpfs_consumers_with_metacopy(self):
+        self.run_tmpfs(["--metacopy"])
+
+    @unittest.skipUnless(Path("/dev/shm").is_dir(), "requires tmpfs")
+    def test_tmpfs_rejects_wrong_mount_and_insufficient_space(self):
+        (self.root / "cache").mkdir(mode=0o700)
+        (self.root / "other").mkdir(mode=0o700)
+        with tempfile.TemporaryDirectory(dir="/dev/shm") as tmp:
+            if self.root.stat().st_dev != Path(tmp).stat().st_dev:
+                bad = self.cache_run("--tmpfs-upper", self.root / "other")
+                self.assertIn("expected tmpfs", bad.stderr)
+                cross = self.cache_run("--tmpfs-upper", tmp, "--private-layers", self.root / "other")
+                self.assertIn("tmpfs", cross.stderr)
+            result = self.cache_run("--tmpfs-upper", tmp, "--tmpfs-min-free", str(1 << 60))
+            self.assertIn("insufficient measured free", result.stderr)
+            self.assertFalse(list(Path(tmp).iterdir()))
+            self.assertFalse((self.root / "cold").exists())
+
     def test_private_incremental_follows_workspace_not_slot(self):
         (self.root / "cache").mkdir(mode=0o700)
         layers = self.root / "layers"
@@ -348,6 +414,8 @@ if sys.argv[2] == "after":
         self.assertNotEqual(self.cache_run(*flags("A", "B")).returncode, 0)
         (self.root / "fail-now").unlink()
         self.assertEqual(run("A", "B")["restored"], 0)
+        batches = self.cached(*flags("A", "B"), "--batches", "2")["batch_results"]
+        self.assertEqual([b["layers"]["restored"] for b in batches], [2, 2])
         self.assertNotEqual(self.cache_run(*flags("A", "A")).returncode, 0)
         self.assertNotEqual(self.cache_run(*flags("D", "E"), "--incremental-dir",
                                            "../incremental").returncode, 0)
