@@ -251,6 +251,7 @@ def worker(index, batch_id, artifact, after, *command):
 def batch(args, root, stack):
     from build_policy import choose, cold_start, read_history, summarize, workload_key
     from stage_hot_view import stage
+    from private_layers import lease
 
     started = time.monotonic()
     for name in ("view/src", "view/out", "view/cargo"):
@@ -342,7 +343,7 @@ def batch(args, root, stack):
     def launch(index, batch_id="-"):
         part = root / index
         for name in ("out", "out-work", "src", "src-work", "cargo"):
-            (part / name).mkdir(parents=True)
+            (part / name).mkdir(parents=True, exist_ok=True)
         use_meta = metacopy and index != "producer"
         merged = part / "merged" if use_meta else "-"
         argv = [
@@ -387,30 +388,32 @@ def batch(args, root, stack):
     for number in range(args.batches):
         start = time.monotonic()
         batch_id = str(number) if args.batches > 1 else "-"
-        with ThreadPoolExecutor(max_workers=args.workspaces) as pool:
-            list(pool.map(launch, indices, [batch_id] * len(indices)))
-        finished = time.monotonic()
-        if tools != fingerprints():
-            raise ValueError("tool changed during consumer build")
-        if base_hash is not None and seal_base(base, args.artifact) != base_hash:
-            raise ValueError("shared output changed")
-        done = time.monotonic()
-        # Sample allocated blocks before releasing private output. Never add
-        # the same base twice, even when aggregating many batches.
-        outputs = [root / index / "out" for index in indices]
-        if base_hash is not None:
-            outputs.append(base)
-        usage = subprocess.check_output(["/usr/bin/du", "-sxc", "-B1", *outputs],
-                                        env=dict(os.environ, LC_ALL="C"))
-        size = int(usage.splitlines()[-1].split()[0])
-        base_bytes = int(usage.splitlines()[-2].split()[0]) if base_hash else 0
+        binding = [cache.key if cache else None, base_hash]
+        with lease(args, root, base, binding) as layers:
+            with ThreadPoolExecutor(max_workers=args.workspaces) as pool:
+                list(pool.map(launch, indices, [batch_id] * len(indices)))
+            finished = time.monotonic()
+            if tools != fingerprints():
+                raise ValueError("tool changed during consumer build")
+            if base_hash is not None and seal_base(base, args.artifact) != base_hash:
+                raise ValueError("shared output changed")
+            done = time.monotonic()
+            # Sample allocated blocks before releasing private output. Never add
+            # the same base twice, even when aggregating many batches.
+            outputs = [root / index / "out" for index in indices]
+            if base_hash is not None:
+                outputs.append(base)
+            usage = subprocess.check_output(["/usr/bin/du", "-sxc", "-B1", *outputs],
+                                            env=dict(os.environ, LC_ALL="C"))
+            size = int(usage.splitlines()[-1].split()[0])
+            base_bytes = int(usage.splitlines()[-2].split()[0]) if base_hash else 0
         if number + 1 < args.batches:
             # Every mount namespace has exited. Move entire consumer trees
             # into TemporaryDirectory for its mode-000 workdir cleanup.
             with tempfile.TemporaryDirectory(dir=root) as trash:
                 for index in indices:
                     (root / index).rename(Path(trash) / index)
-        samples.append(dict(batch=number, consumers_s=finished - start,
+        samples.append(dict(batch=number, layers=layers, consumers_s=finished - start,
                             verify_s=done - finished, private_bytes=size - base_bytes,
                             output_bytes=size, sample_cleanup_s=time.monotonic() - done))
     return dict(tree=args.tree, files=hot["files"], workspaces=args.workspaces,
@@ -431,7 +434,9 @@ def batch(args, root, stack):
 def main():
     from build_policy import MODES, record
 
+    from private_layers import options, validate
     p = argparse.ArgumentParser(description=__doc__)
+    options(p)
     for name in ("source", "repo", "paths", "parent"):
         p.add_argument("--" + name, type=Path, required=True)
     p.add_argument("--tree", required=True, help="full Git tree ID for source")
@@ -482,6 +487,9 @@ def main():
                 or any(c in str(args.base_cache) for c in ",:\\\n")
                 or args.base_cache.stat().st_dev != parent.stat().st_dev):
             p.error("base cache must be outside source on the same filesystem as --parent")
+    validate(args, parent, args.base_cache)
+    if args.private_layers and args.strategy != "shared":
+        p.error("private layers require explicit shared output mode")
     if args.history_dir is not None:
         if args.history_dir.resolve().is_relative_to(args.source.resolve(strict=True)):
             p.error("--history-dir must be outside the source")

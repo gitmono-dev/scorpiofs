@@ -131,6 +131,89 @@ def acquire(slot, objects, dest, build):
         os.close(fd)
 
 
+# One action per process. POSIX range locks vanish on process exit. Addresses
+# only coordinate requests; the full digest is always used to read an object.
+_PRIVATE_AFTER = 16
+
+
+def history(fd, reused=None):
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        raw = os.pread(fd, 1, 0)
+        misses = raw[0] if raw and raw[0] <= _PRIVATE_AFTER else 0
+        if reused is not None:
+            new = 0 if reused else min(_PRIVATE_AFTER, misses + 1)
+            if new != misses:
+                os.pwrite(fd, bytes([new]), 0)
+        return misses >= _PRIVATE_AFTER
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def adaptive(root, action, family, dest, build):
+    """After a streak of unique builds, admit only results with a waiter."""
+    actions = private(root / "actions", True)
+    slot = actions / action
+    objects = private(root / "objects", True)
+    traffic = private(root / "traffic", True)
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
+    hint = os.open(traffic / family, flags, 0o600)
+    try:
+        info = os.fstat(hint)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
+            raise ValueError("expected an independent hint file")
+        gate = os.open(traffic / "active", flags, 0o600)
+        try:
+            start = time.monotonic()
+            offset = 2 * int(action[:15], 16)
+            joined = False
+            try:
+                fcntl.lockf(gate, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, offset)
+            except BlockingIOError:
+                # Announce interest while waiting. The private producer
+                # promotes the result if another process is waiting.
+                joined = True
+                fcntl.lockf(gate, fcntl.LOCK_SH, 1, offset + 1)
+                fcntl.lockf(gate, fcntl.LOCK_EX, 1, offset)
+                fcntl.lockf(gate, fcntl.LOCK_UN, 1, offset + 1)
+            wait = time.monotonic() - start
+            if os.path.lexists(slot):
+                private(slot)
+                if os.path.lexists(slot / "entry"):
+                    fcntl.lockf(gate, fcntl.LOCK_UN, 1, offset)
+                    sha = read_entry(slot, objects, dest)
+                    history(hint, True)
+                    return "joined" if joined else "hit", sha, wait
+
+            if history(hint) and not joined and not slot.exists():
+                result, sha, mode = build()
+                try:
+                    fcntl.lockf(gate, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, offset + 1)
+                except BlockingIOError:
+                    # Publish through the normal immutable path. The same
+                    # process must not execute this command twice.
+                    built = result, sha, mode
+
+                    def completed():
+                        return built
+
+                    build = completed
+                else:
+                    # Work is already under dest.parent. No shared inode,
+                    # extra copy, object, manifest, or per-action directory.
+                    result.chmod(mode)
+                    result.replace(dest)
+                    return "private", sha, wait
+
+            status, sha, delay = acquire(private(slot, True), objects, dest, build)
+            history(hint, status != "executed" or joined)
+            return status, sha, wait + delay
+        finally:
+            os.close(gate)
+    finally:
+        os.close(hint)
+
+
 def prepare(inputs, work):
     files = {}
     for logical, source in inputs:
@@ -153,6 +236,8 @@ def run(args):
     if not args.tool.is_absolute() or not args.output.parent.is_dir():
         raise ValueError("expected absolute tool and existing output parent")
     tool = args.tool.resolve(strict=True)
+    if args.adaptive and (not args.cache or not args.family):
+        raise ValueError("adaptive policy requires a cache and target family")
     if args.cache and (not args.scope or not args.platform or not args.cache.is_absolute()):
         raise ValueError("sharing requires absolute cache, scope and platform")
     if args.cache and any(p and p.resolve().is_relative_to(args.cache.resolve())
@@ -187,9 +272,13 @@ def run(args):
 
         if args.cache:
             root = private(private(args.cache) / key(args.scope), True)
-            objects = private(root / "objects", True)
-            slot = private(private(root / "actions", True) / action, True)
-            status, sha, wait = acquire(slot, objects, args.output, build)
+            if args.adaptive:
+                family = key([args.platform, args.family, str(tool), tool_sha, sorted(files)])
+                status, sha, wait = adaptive(root, action, family, args.output, build)
+            else:
+                objects = private(root / "objects", True)
+                slot = private(private(root / "actions", True) / action, True)
+                status, sha, wait = acquire(slot, objects, args.output, build)
         else:
             result, sha, mode = build()
             copy_out(result, args.output, sha, mode)
@@ -206,6 +295,8 @@ def main():
     p.add_argument("--input", nargs=2, action="append", default=[])
     p.add_argument("--env", nargs=2, action="append", default=[])
     p.add_argument("--cache", type=Path)
+    p.add_argument("--adaptive", action="store_true")
+    p.add_argument("--family")
     p.add_argument("--scope")
     p.add_argument("--platform")
     p.add_argument("argv", nargs=argparse.REMAINDER)

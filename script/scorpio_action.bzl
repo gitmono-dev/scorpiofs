@@ -17,6 +17,8 @@ def _impl(ctx):
     )
     if ctx.attrs.cache:
         cmd.add("--cache", ctx.attrs.cache, "--scope", ctx.attrs.scope, "--platform", ctx.attrs.platform)
+        if ctx.attrs.policy == "adaptive":
+            cmd.add("--adaptive", "--family", str(ctx.label.raw_target()))
     for name, src in ctx.attrs.inputs.items():
         cmd.add("--input", name, src)
     for name, value in ctx.attrs.env.items():
@@ -33,6 +35,7 @@ _action = rule(
         "env": attrs.dict(attrs.string(), attrs.string()),
         "inputs": attrs.dict(attrs.string(), attrs.source()),
         "platform": attrs.string(),
+        "policy": attrs.string(),
         "runner": attrs.source(),
         "scope": attrs.string(),
         "tool": attrs.string(),
@@ -48,6 +51,7 @@ def scorpio_action(name, runner, tool, inputs, args, env = {}, **kwargs):
         inputs = inputs,
         args = args,
         env = env,
+        policy = read_root_config("scorpio", "policy", "always"),
         cache = read_root_config("scorpio", "cache", ""),
         scope = read_root_config("scorpio", "scope", ""),
         platform = read_root_config("scorpio", "platform", ""),

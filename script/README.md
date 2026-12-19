@@ -233,8 +233,53 @@ build_views "$tmp/second" 1 auto
   the one persistent output from all per-view output blocks.
   `output_bytes = base_bytes + private_bytes` within a batch. Count each
   key only once across batches. The manifest and empty mountpoint add
-  a small amount of disk space. Only the clean base persists. New views
-  never inherit previous worktree edits or their private incremental files.
+  a small amount of disk space. By default, only the clean base persists.
+  New views can opt in to private compiler state as described below.
+
+### Private rustc incremental layers
+
+For trusted local builds, add these options to a two-workspace invocation of
+`build_view.py --strategy shared --base-cache ... --cache-scope ...` or
+`update_worktrees.py --build ...` before the command separator:
+
+```sh
+--private-layers "$layers" --workspace-id fork-a --workspace-id fork-b \
+  --layer-profile "$pinned_consumer_recipe" \
+  --incremental-dir x86_64-unknown-linux-gnu/stage1-rustc/x86_64-unknown-linux-gnu/release/incremental
+```
+
+* Use an existing private mode-0700 directory on the same local filesystem
+  as scratch. Keep it separate from the source, shared build cache and action
+  cache. Never give untrusted workers the same UID or access to this directory.
+  Each workspace ID must be unique in the batch. Use stable, authorized IDs,
+  one per slot. The update controller still tracks source patches by slot.
+  Keep the ID order fixed for that source series. The independent build view
+  can change the slot order between invocations.
+* Pin consumer flags, toolchain, target, dependencies, permissions and recipe
+  in the profile. Keep it stable across ordinary edits. The private identity
+  also includes the verified build context, base seal and inode, OS, mount
+  mode and path list. A changed identity starts cold. Repeat the path option
+  for disjoint directories ending in `incremental` under `view/out`. Only
+  the selected private OverlayFS deltas survive. No Cargo fingerprints,
+  full build directories, writable sibling state or linked binaries are shared.
+  Changes to the base never replay a stale Upper over new build outputs.
+* A nonblocking exclusive lease protects each identity. Before mounting, the
+  controller checks the saved content and link structure and moves that state
+  out of the cache. It rejects corruption, symlinks and external data links.
+  Kernel deletion markers survive. Wait for all child processes to exit.
+  After a successful group and base verification, the controller seals and
+  renames the next generation into place per workspace. A failed or killed
+  run may leave cold slots and unreferenced files. There is no multi-slot
+  transaction, power-loss guarantee or automatic eviction. Quiesce all users
+  before removing obsolete entries.
+* See `batch_results[].layers` or the update result's `layers` for the
+  restored and saved slot counts and the estimated retained data blocks in
+  bytes. Restored sessions do not guarantee a rustc query hit. The sample of
+  private output blocks already includes the deltas. Measure the cache after
+  teardown for exact retained space including directories and seals. Use
+  external wall time to include the final sample, save and cleanup.
+* This works independently of [adaptive Buck2 action admission](../docs/buck2-action-sharing.md#adaptive-admission).
+  Neither feature updates the immutable base.
 
 ### Successive groups on a fixed snapshot
 

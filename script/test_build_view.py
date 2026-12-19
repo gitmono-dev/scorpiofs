@@ -313,6 +313,45 @@ else:
             self.assertEqual((self.root / str(i)).read_text(), str(os.getuid()))
         self.assertFalse(list(self.root.glob("scorpio-batch-*")))
 
+    def test_private_incremental_follows_workspace_not_slot(self):
+        (self.root / "cache").mkdir(mode=0o700)
+        layers = self.root / "layers"
+        layers.mkdir(mode=0o700)
+        (self.root / "driver.py").write_text(RECIPE + """
+if sys.argv[2] == "after":
+    inc = out / "debug/incremental"
+    inc.mkdir(parents=True, exist_ok=True)
+    previous = inc / "private"
+    (log / ("old-" + index)).write_text(previous.read_text() if previous.exists() else "-")
+    previous.write_text(index)
+    if (log / "fail-now").exists() and index == "1":
+        raise RuntimeError("consumer failed")
+""")
+
+        def flags(a, b, profile="v1"):
+            return ["--private-layers", layers, "--layer-profile", profile,
+                    "--workspace-id", a, "--workspace-id", b, "--incremental-dir", "debug/incremental"]
+
+        def run(a, b, profile="v1"):
+            record = self.cached(*flags(a, b, profile))
+            return record["batch_results"][0]["layers"]
+
+        self.assertEqual(run("A", "B")["restored"], 0)
+        saved = run("B", "A")
+        self.assertEqual((saved["restored"], saved["saved"]), (2, 2))
+        self.assertEqual((self.root / "old-0").read_text(), "1")
+        self.assertEqual((self.root / "old-1").read_text(), "0")
+        self.assertEqual(run("B", "C")["restored"], 1)
+        self.assertEqual((self.root / "old-1").read_text(), "-")
+        self.assertEqual(run("A", "B", "v2")["restored"], 0)
+        (self.root / "fail-now").touch()
+        self.assertNotEqual(self.cache_run(*flags("A", "B")).returncode, 0)
+        (self.root / "fail-now").unlink()
+        self.assertEqual(run("A", "B")["restored"], 0)
+        self.assertNotEqual(self.cache_run(*flags("A", "A")).returncode, 0)
+        self.assertNotEqual(self.cache_run(*flags("D", "E"), "--incremental-dir",
+                                           "../incremental").returncode, 0)
+
     @unittest.skipUnless(os.environ.get("SCORPIO_TEST_METACOPY") == "1",
                          "opt in on a trusted host with noninteractive sudo")
     def test_metacopy_uses_the_existing_base_but_separate_history(self):

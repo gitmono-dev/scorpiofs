@@ -140,7 +140,10 @@ class Integration(unittest.TestCase):
     def test_stream_seed_and_recover(self):
         self.rolling_build(["--low-io-seed"])
 
-    def rolling_build(self, options):
+    def test_private_layers_reset_on_producer_change(self):
+        self.rolling_build([], persist=True)
+
+    def rolling_build(self, options, persist=False):
         from shutil import which
         tool = str(Path(which("python3")).resolve())
         seed = self.dir / "seed"
@@ -165,10 +168,22 @@ class Integration(unittest.TestCase):
         check = ("out=Path(os.environ['CARGO_TARGET_DIR'])/'artifact';"
                  "assert out.read_bytes()==Path('a').read_bytes();"
                  "out.write_text('private')")
-        self.assertFalse(self.invoke(check, extra=extra)["producer"])
+        if persist:
+            layers = self.dir / "layers"
+            layers.mkdir(mode=0o700)
+            extra.extend(["--private-layers", layers, "--workspace-id", "left",
+                          "--workspace-id", "right", "--layer-profile", "test",
+                          "--incremental-dir", "incremental"])
+            check += ("; inc=out.parent/'incremental'; inc.mkdir(exist_ok=True);"
+                      " f=inc/'cache'; assert not f.exists() or f.read_text()==i; f.write_text(i)")
+        cold = self.invoke(check, extra=extra)
+        self.assertFalse(cold["producer"])
+        self.assertEqual(cold["layers"]["restored"], 0)
         (self.src / "unselected").write_text("ignored")
         self.update_tree()
-        self.assertFalse(self.invoke(check, extra=extra)["producer"])
+        hit = self.invoke(check, extra=extra)
+        self.assertFalse(hit["producer"])
+        self.assertEqual(hit["layers"]["restored"], 2 if persist else 0)
         self.file.write_text("modified")
         os.utime(self.file, (0, 0))
         self.update_tree()
@@ -189,6 +204,7 @@ class Integration(unittest.TestCase):
         if options:
             self.assertEqual(update["seed_stream_bytes"], len(first))
         self.assertTrue(update["producer"])
+        self.assertEqual(update["layers"]["restored"], 0)
         self.assertEqual(update["seed_copy_fused"], bool(options))
         ptr = self.state / "current"
         before = ptr.read_bytes()
@@ -196,6 +212,7 @@ class Integration(unittest.TestCase):
         self.assertEqual(ptr.read_bytes(), before)
         update = self.invoke(check, extra=extra)
         self.assertTrue(update["producer"])
+        self.assertEqual(update["layers"]["restored"], 0)
         self.assertEqual(update["seed_copy_fused"], bool(options))
         self.assertFalse(self.invoke(check, extra=extra)["producer"])
         self.assertEqual(original.read_bytes(), first)

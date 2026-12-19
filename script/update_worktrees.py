@@ -175,6 +175,7 @@ def prepare(args, work, old, new, metrics):
             base.rename(cached)
         return dict(recipe=recipe, key=key, rolling=base != origin, seal=signature, seed_seal=seed_seal)
 
+    metrics["layer_binding"] = fingerprint([args.scope, key, recipe, signature])
     return active, base, env, finish
 
 
@@ -223,12 +224,15 @@ def advance(args, work, pending):
     def consume(i):
         return launch(work, active, new, base, env, str(i), args.command, patches[i], args.metacopy)
 
-    with ThreadPoolExecutor(max_workers=args.workspaces) as pool:
-        upper = list(pool.map(consume, range(args.workspaces)))
-    metrics["consumers_s"] = time.monotonic() - t
-    t = time.monotonic()
-    build = finish() if finish else None
-    metrics["verify_s"] = time.monotonic() - t
+    from private_layers import lease
+    with lease(args, work, base, metrics.pop("layer_binding", None)) as layers:
+        with ThreadPoolExecutor(max_workers=args.workspaces) as pool:
+            upper = list(pool.map(consume, range(args.workspaces)))
+        metrics["consumers_s"] = time.monotonic() - t
+        t = time.monotonic()
+        build = finish() if finish else None
+        metrics["verify_s"] = time.monotonic() - t
+    metrics["layers"] = layers
     new.pop("lower")
     new.update(upper=upper, scope=args.scope, build=build)
     generation = str(uuid.uuid4())
@@ -242,7 +246,9 @@ def advance(args, work, pending):
 
 
 def main():
+    from private_layers import options, validate
     p = argparse.ArgumentParser(description=__doc__)
+    options(p)
     for name in ("state", "paths", "repo", "source"):
         p.add_argument("--" + name, type=Path, required=True)
     p.add_argument("--tree", required=True)
@@ -267,6 +273,8 @@ def main():
             or args.state.is_relative_to(args.source.resolve(strict=True))
             or any(c in str(args.state) for c in ",:\\\n")):
         p.error("use a private safe directory outside source as an ordinary user")
+    private_base = read(args.build)["seed"]["base_cache"] if args.build and args.private_layers else None
+    validate(args, args.state, private_base)
     fd = os.open(args.state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)

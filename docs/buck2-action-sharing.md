@@ -64,6 +64,35 @@ A normal `cargo`, `x.py` or arbitrary Buck target gains no automatic caching.
 Expose a separate action for each shareable dependency. Opaque builds can
 only share the declared outputs of the entire command.
 
+## Adaptive admission
+
+For custom `scorpio_action` rules, add `--action-policy adaptive` alongside the
+three cache options. Keep the same policy for all concurrent participants.
+The default `always` publishes every successful miss, which is useful when a
+later parent or sibling needs guaranteed access to a fork's exact result.
+
+Adaptive mode still checks the full key and verifies the output on every hit.
+It counts consecutive cold completions per trust scope, platform, Buck target,
+tool and logical input name set. After 16 misses it stops writing unrequested
+one-off results into the shared cache. A private execution reports `private`
+and moves the checked file to its private destination. A later request cannot
+look up an unpublished result. A hit or successful shared execution with a
+waiter restarts admission. The threshold is a heuristic, not a count of active
+worktrees.
+
+One action process holds a local byte-range lock while producing a cold key.
+A waiter signals demand on the adjacent byte. If the producer sees demand at
+the publication decision it admits the output for all waiters without running
+the command again. A request that arrives after the decision can trigger a
+new execution. A short lock address collision may cause extra waiting or
+admission but never selects an object. Identity still requires the entire
+action digest. Each scope keeps a single lock file plus one small hint file
+per family. These are advisory local controls, independent of Buck2 REAPI.
+
+A private result and [rustc incremental state](../script/README.md#private-rustc-incremental-layers)
+serve different purposes. An action hit only delivers the declared output.
+Private compiler state follows the workspace that actually ran the compiler.
+
 ## Contract and lifecycle
 
 * Supply the complete logical input closure, including generated files.

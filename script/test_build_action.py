@@ -98,6 +98,67 @@ if Path(sys.argv[1]+".fail").exists():
         self.assertEqual((self.root / "3/binary").read_text(), "sharedx")
         self.assertEqual((self.root / "4/binary").read_text(), "private")
 
+    def test_adaptive_private_then_concurrent_and_warm(self):
+        def cli(i):
+            args = self.argv(i)
+            args[3:3] = ["--adaptive", "--family", "//:app"]
+            return args
+
+        def call(i):
+            return json.loads(subprocess.check_output(cli(i), timeout=10))
+
+        for i in range(action._PRIVATE_AFTER):
+            self.source.write_text(f"fork {i}")
+            self.assertEqual(call(i)["status"], "executed")
+        self.source.write_text("one-off")
+        first = call("private")
+        self.assertEqual(first["status"], "private")
+        self.assertTrue(os.access(self.root / "private/binary", os.X_OK))
+        self.assertEqual((self.root / "private/binary").read_text(), "one-off")
+        self.assertEqual(len(list(self.cache.glob("*/actions/*"))), action._PRIVATE_AFTER)
+
+        self.source.write_text("shared again")
+        self.calls.unlink()
+        self.calls.with_suffix(".hold").touch()
+        with subprocess.Popen(cli("first"), stdout=subprocess.PIPE) as leader:
+            until = time.monotonic() + 5
+            while not self.calls.exists() and time.monotonic() < until:
+                time.sleep(.01)
+            follower = call("second")
+            result = json.loads(leader.communicate(timeout=10)[0])
+        self.assertEqual((result["status"], follower["status"]), ("executed", "joined"))
+        self.assertEqual(call("late")["status"], "hit")
+        self.assertEqual((self.root / "late/binary").read_text(), "shared again")
+        self.assertEqual(self.calls.read_text(), "started\n")
+        self.calls.with_suffix(".hold").unlink()
+        self.source.write_text("probe after demand")
+        self.assertEqual(call("again")["status"], "executed")
+
+    def test_adaptive_never_skips_existing_hits(self):
+        first = self.invoke(0)
+        args = self.argv(1)
+        args[3:3] = ["--adaptive", "--family", "//:lib"]
+        second = json.loads(subprocess.check_output(args, timeout=10))
+        self.assertEqual(second["action"], first["action"])
+        self.assertEqual(second["status"], "hit")
+
+    def test_adaptive_refuses_linked_hint(self):
+        def cli(i):
+            args = self.argv(i)
+            args[3:3] = ["--adaptive", "--family", "//:app"]
+            return args
+
+        subprocess.check_output(cli(0), timeout=10)
+        hint, = (p for p in self.cache.glob("*/traffic/*") if p.name != "active")
+        outside = self.root / "other"
+        outside.write_bytes(b"original")
+        hint.unlink()
+        hint.hardlink_to(outside)
+        result = subprocess.run(cli(1), capture_output=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / "1/binary").exists())
+        self.assertEqual(outside.read_bytes(), b"original")
+
     def test_partial_failure_and_retry(self):
         fail = self.calls.with_suffix(".fail")
         fail.touch()

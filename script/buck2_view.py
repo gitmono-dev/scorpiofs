@@ -18,6 +18,7 @@ def main():
     p.add_argument("--results", type=Path, required=True,
                    help="private, fresh invocation directory outside the source")
     p.add_argument("--action-cache", type=Path, help="private local cache for scorpio_action rules")
+    p.add_argument("--action-policy", choices=("always", "adaptive"), default="always")
     p.add_argument("--action-scope", help="trusted principal, project and sharing policy")
     p.add_argument("--action-platform", help="pinned toolchain and external dependency identity")
     p.add_argument("targets", nargs="+")
@@ -46,6 +47,9 @@ def main():
         for k, v in (("cache", cache.resolve()), ("scope", args.action_scope),
                      ("platform", args.action_platform)):
             options += ["-c", f"scorpio.{k}={v}"]
+        options += ["-c", f"scorpio.policy={args.action_policy}"]
+    elif args.action_policy == "adaptive":
+        p.error("adaptive policy requires an action cache")
     attempt = "scorpio-" + uuid.uuid4().hex
     cmd = [args.binary, "--isolation-dir", attempt, "build", "--no-buckd",
            "--console=simple", "--show-json-output", *options, "--", *args.targets]
