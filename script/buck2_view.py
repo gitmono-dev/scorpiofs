@@ -17,6 +17,9 @@ def main():
     p.add_argument("--binary", type=Path, required=True)
     p.add_argument("--results", type=Path, required=True,
                    help="private, fresh invocation directory outside the source")
+    p.add_argument("--action-cache", type=Path, help="private local cache for scorpio_action rules")
+    p.add_argument("--action-scope", help="trusted principal, project and sharing policy")
+    p.add_argument("--action-platform", help="pinned toolchain and external dependency identity")
     p.add_argument("targets", nargs="+")
     args = p.parse_args()
     idx = os.environ["SCORPIO_VIEW_INDEX"]
@@ -30,9 +33,22 @@ def main():
         p.error("expected a private result directory outside the source")
     env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "TZ", "USER", "LOGNAME")
            if k in os.environ}
+    options = []
+    if any(v is not None for v in (args.action_cache, args.action_scope, args.action_platform)):
+        cache = args.action_cache
+        if (not cache or not cache.is_absolute() or cache.is_symlink() or not cache.is_dir()
+                or cache.stat().st_uid != os.getuid() or cache.stat().st_mode & 0o077
+                or cache.resolve().is_relative_to(Path.cwd())
+                or results.is_relative_to(cache.resolve()) or cache.resolve().is_relative_to(results)
+                or not all(re.fullmatch(r"[A-Za-z0-9_.:+/-]+", v or "")
+                           for v in (args.action_scope, args.action_platform, str(cache)))):
+            p.error("provide a separate private action cache, scope and pinned platform")
+        for k, v in (("cache", cache.resolve()), ("scope", args.action_scope),
+                     ("platform", args.action_platform)):
+            options += ["-c", f"scorpio.{k}={v}"]
     attempt = "scorpio-" + uuid.uuid4().hex
     cmd = [args.binary, "--isolation-dir", attempt, "build", "--no-buckd",
-           "--console=simple", "--show-json-output", "--", *args.targets]
+           "--console=simple", "--show-json-output", *options, "--", *args.targets]
     generated = Path("buck-out")
     # Never remove a checked-out or replayed buck-out, including a symlink.
     generated.mkdir(mode=0o700)
@@ -57,6 +73,21 @@ def main():
                 with copy.open("rb") as f:
                     manifest[target] = dict(file=copy.name,
                                             sha256=hashlib.file_digest(f, "sha256").hexdigest())
+                if options and path.name == "artifact":
+                    # Buck2 may point the two sibling symlinks at different
+                    # content-addressed directories. Resolve each independently.
+                    sidecar = Path(name).with_name("scorpio-receipt.json")
+                    if sidecar.exists():
+                        sidecar = sidecar.resolve(strict=True)
+                        if (not sidecar.is_relative_to(root) or not sidecar.is_file()
+                                or sidecar.stat().st_size > 2048):
+                            raise ValueError("invalid action receipt")
+                        receipt = json.loads(sidecar.read_bytes())
+                        if receipt["sha256"] != manifest[target]["sha256"]:
+                            raise ValueError("action output does not match receipt")
+                        manifest[target]["action"] = receipt
+                        if path.stat().st_mode & 0o111:
+                            copy.chmod(0o700)
             (dest / "manifest.json").write_text(json.dumps(dict(
                 attempt=attempt, targets=manifest, worktree=int(idx))))
             dest.rename(results / idx)

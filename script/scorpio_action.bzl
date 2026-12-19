@@ -1,0 +1,55 @@
+"""Local file actions for trusted, deterministic Buck2 builds on ScorpioFS."""
+
+def _impl(ctx):
+    out = ctx.actions.declare_output("artifact")
+    receipt = ctx.actions.declare_output("scorpio-receipt.json")
+    cmd = cmd_args(
+        "/usr/bin/python3",
+        "-I",
+        "-B",
+        ctx.attrs.runner,
+        "--tool",
+        ctx.attrs.tool,
+        "--output",
+        out.as_output(),
+        "--receipt",
+        receipt.as_output(),
+    )
+    if ctx.attrs.cache:
+        cmd.add("--cache", ctx.attrs.cache, "--scope", ctx.attrs.scope, "--platform", ctx.attrs.platform)
+    for name, src in ctx.attrs.inputs.items():
+        cmd.add("--input", name, src)
+    for name, value in ctx.attrs.env.items():
+        cmd.add("--env", name, value)
+    cmd.add("--", ctx.attrs.args)
+    ctx.actions.run(cmd, category = "scorpio_action", local_only = True)
+    return [DefaultInfo(default_output = out, other_outputs = [receipt])]
+
+_action = rule(
+    impl = _impl,
+    attrs = {
+        "args": attrs.list(attrs.string()),
+        "cache": attrs.string(),
+        "env": attrs.dict(attrs.string(), attrs.string()),
+        "inputs": attrs.dict(attrs.string(), attrs.source()),
+        "platform": attrs.string(),
+        "runner": attrs.source(),
+        "scope": attrs.string(),
+        "tool": attrs.string(),
+    },
+)
+
+def scorpio_action(name, runner, tool, inputs, args, env = {}, **kwargs):
+    """Run a fixed tool on logical relative inputs. The tool must create 'out'."""
+    _action(
+        name = name,
+        runner = runner,
+        tool = tool,
+        inputs = inputs,
+        args = args,
+        env = env,
+        cache = read_root_config("scorpio", "cache", ""),
+        scope = read_root_config("scorpio", "scope", ""),
+        platform = read_root_config("scorpio", "platform", ""),
+        **kwargs
+    )

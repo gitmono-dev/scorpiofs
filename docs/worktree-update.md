@@ -168,6 +168,10 @@ A failed group can leave successful per-slot exports. Accept them only after
 the controller returns a successful generation. This adapter does not share
 a live Buck daemon or turn a Cargo seed into a Buck action cache.
 
+For opt-in local single-flight across these private attempts, see
+[Sharing Buck2 actions](buck2-action-sharing.md). The companion rule shares
+declared file outputs under an explicit trust scope without modifying the seed.
+
 The integration check uses an actual Orion2 fixture and agent. It binds
 loopback only, creates a disposable fixed full workspace, verifies two private
 edits inside real Buck actions and checks cleanup before destroying that
