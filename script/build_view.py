@@ -86,8 +86,33 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def _large_digest(path, expected):
-    # An asynchronous open must still refer to the recorded file. Verify the
+def _stream_digest(source, dest, expected, sparse):
+    # Write exclusively inside the controller's unpublished temporary tree.
+    # Avoid expanding large sparse files when reflinks are unavailable.
+    digest = hashlib.sha256()
+    # Only inspect individual pages for sparse inputs. Keep both streams
+    # buffered to avoid turning a large extent into thousands of small I/Os.
+    block = 4096 if sparse else 1 << 20
+    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb", buffering=(1 << 20) if sparse else -1) as out:
+        remaining = expected.st_size
+        while remaining:
+            data = source.read(min(block, remaining))
+            if not data:
+                raise ValueError("output changed during verification")
+            digest.update(data)
+            if sparse and data.count(0) == len(data):
+                out.seek(len(data), os.SEEK_CUR)
+            else:
+                out.write(data)
+            remaining -= len(data)
+        if sparse:
+            out.truncate(expected.st_size)
+    return digest.hexdigest()
+
+
+def _large_digest(path, expected, dest=None):
+    # A delayed open must still refer to the recorded file. Verify the
     # inode and change time on the open descriptor before and after hashing.
     def check(stream):
         st = os.fstat(stream.fileno())
@@ -96,14 +121,65 @@ def _large_digest(path, expected):
             raise ValueError("output changed during verification")
 
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as f:
+    sparse = dest is not None and expected.st_blocks * 512 < expected.st_size
+    with os.fdopen(fd, "rb", buffering=(1 << 20) if sparse else -1) as f:
         check(f)
-        value = hashlib.file_digest(f, "sha256").hexdigest()
+        value = (hashlib.file_digest(f, "sha256").hexdigest() if dest is None
+                 else _stream_digest(f, dest, expected, sparse))
         check(f)
         return value
 
 
-def seal(root, artifact, jobs=1):
+def _output_attrs(path):
+    attrs = os.listxattr(path, follow_symlinks=False)
+    if any(x.startswith(("user.overlay.", "trusted.overlay.")) for x in attrs):
+        raise ValueError("unexpected overlay metadata")
+    return attrs
+
+
+def copy_seed(root, dest, artifact, expected):
+    """Hash and detach a seed in one serial pass. Return logical bytes read.
+
+    Only use inside the controller's private temporary tree. It owns cleanup
+    on failure and must not start the producer before this function returns.
+    """
+    root_st = root.lstat()
+    if not stat.S_ISDIR(root_st.st_mode):
+        raise ValueError("invalid seed directory")
+    directories = [(root, dest, root_st, _output_attrs(root))]
+    dest.mkdir(mode=0o700)
+    copied = 0
+
+    def metadata(src, dst, st, attrs):
+        os.chmod(dst, stat.S_IMODE(st.st_mode))
+        for key in attrs:
+            value = os.getxattr(src, key, follow_symlinks=False)
+            os.setxattr(dst, key, value, follow_symlinks=False)
+        os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns), follow_symlinks=False)
+
+    def mirror(src, name, st, attrs, first):
+        nonlocal copied
+        dst = dest / name
+        if first is None:
+            dst.mkdir(mode=0o700)
+            directories.append((src, dst, st, attrs))
+        elif first != name:
+            os.link(dest / first, dst, follow_symlinks=False)
+        else:
+            value = _large_digest(src, st, dst)
+            metadata(src, dst, st, attrs)
+            copied += st.st_size
+            return value
+
+    if seal(root, artifact, mirror=mirror) != expected:
+        raise ValueError("untrusted build output")
+    # Child creation changes directory times. Restore restrictive modes last.
+    for directory in reversed(directories):
+        metadata(*directory)
+    return copied
+
+
+def seal(root, artifact, jobs=1, *, mirror=None):
     """Reject ambiguous overlay inputs, including aliases outside the batch."""
     manifest = hashlib.sha256()
     links = {}
@@ -123,21 +199,25 @@ def seal(root, artifact, jobs=1):
         for path in sorted(root.rglob("*")):
             st = path.lstat()
             name = str(path.relative_to(root))
-            if any(x.startswith(("user.overlay.", "trusted.overlay."))
-                   for x in os.listxattr(path, follow_symlinks=False)):
-                raise ValueError("unexpected overlay metadata")
+            attrs = _output_attrs(path)
             if stat.S_ISREG(st.st_mode):
                 inode = (st.st_dev, st.st_ino)
                 if inode not in links:
-                    if jobs > 1 and st.st_size >= 1 << 20:
+                    if mirror is not None:
+                        value = mirror(path, name, st, attrs, name)
+                    elif jobs > 1 and st.st_size >= 1 << 20:
                         value = pool.submit(_large_digest, path, st)
                     else:
                         value = digest(path)
                     links[inode] = [name, st.st_nlink, value]
+                elif mirror is not None:
+                    mirror(path, name, st, attrs, links[inode][0])
                 links[inode][1] -= 1
                 first, _, content = links[inode]
                 found |= name == artifact
             elif stat.S_ISDIR(st.st_mode):
+                if mirror is not None:
+                    mirror(path, name, st, attrs, None)
                 first = content = None
             else:
                 raise ValueError(f"unsupported output type: {name!r}")

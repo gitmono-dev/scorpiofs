@@ -20,7 +20,7 @@ if __name__ == "__main__" and sys.flags.isolated:
 
 from build_cache import BaseCache
 from build_policy import private_dir
-from build_view import _MOUNT, digest, seal
+from build_view import _MOUNT, copy_seed, digest, seal
 from worktree_layers import Conflict, apply_patch, capture, project, rebase
 
 
@@ -84,8 +84,8 @@ def prepare(args, work, old, new, metrics):
     if config is None:
         if old and old.get("build"):
             raise ValueError("cannot drop build configuration")
-        if args.metacopy:
-            raise ValueError("metacopy requires a build base")
+        if args.metacopy or args.low_io_seed:
+            raise ValueError("metacopy and low-io-seed require a build base")
         env.update(CARGO_HOME=str(work / "view/cargo"), CARGO_TARGET_DIR=str(work / "view/out"))
         return work, None, env, None
     spec = argparse.Namespace(**config["seed"])
@@ -119,26 +119,26 @@ def prepare(args, work, old, new, metrics):
         private_dir(folder)
     env.update(CARGO_HOME=str(active / "view/cargo"), CARGO_TARGET_DIR=str(active / "view/out"))
     cached = args.state / "rolling"
+    checking = time.monotonic()
+    changed = False
+    fused = False
     if previous:
-        base = cached if previous["rolling"] else origin
-        if base.exists():
-            signature = verify(base)
-            if signature != previous["seal"]:
-                raise ValueError("untrusted build output")
-        else:
-            # A failed build may have consumed the disposable copy. Never
-            # treat the original seed as an exact hit for a later projection.
-            base = origin
-            signature = verify(origin)
-            if signature != previous["seed_seal"]:
-                raise ValueError("seed changed")
+        # A failed build may have consumed the disposable copy. The seed
+        # needs a producer even when the projected inputs didn't change.
+        recover = previous["rolling"] and not cached.exists()
+        base = cached if previous["rolling"] and not recover else origin
+        changed = old["files"] != new["files"] or recover
         seed_seal = previous["seed_seal"]
+        expected = seed_seal if recover else previous["seal"]
+        fused = args.low_io_seed and changed and base == origin
+        if not fused:
+            signature = verify(base)
+            if signature != expected:
+                raise ValueError("seed changed" if recover else "untrusted build output")
     else:
         base = origin
         signature = seed.acquire(None, functools.partial(seal, jobs=args.verify_jobs))
         seed_seal = signature
-    changed = bool(old and (old["files"] != new["files"]
-                            or previous["rolling"] and base == origin))
     # Never leave a reusable writable copy visible during a consumer run.
     # If the controller is killed with mounts alive, the next invocation
     # recovers from the immutable seed, never from that orphaned copy.
@@ -151,8 +151,13 @@ def prepare(args, work, old, new, metrics):
         dest.parent.mkdir()
         if base == origin:
             # Never hard-link a writable compiler output to the source base.
-            subprocess.run(["cp", "-a", "--reflink=auto", "--", origin, dest], check=True)
+            if fused:
+                metrics["seed_stream_bytes"] = copy_seed(origin, dest, spec.artifact, expected)
+            else:
+                subprocess.run(["cp", "-a", "--reflink=auto", "--", origin, dest], check=True)
             metrics["seed_copy_bytes"] = disk(dest)
+            metrics["seed_prepare_s"] = time.monotonic() - checking
+            metrics["seed_copy_fused"] = fused
         else:
             cached.rename(dest)
         start = time.monotonic()
@@ -248,6 +253,8 @@ def main():
     p.add_argument("--max-bytes", type=int, default=128 << 20)
     p.add_argument("--verify-jobs", type=int, choices=range(1, 9), default=2)
     p.add_argument("--build", type=Path, help="trusted producer and seed recipe")
+    p.add_argument("--low-io-seed", action="store_true",
+                   help="verify and stream the initial private copy together on non-reflink storage")
     p.add_argument("--metacopy", action="store_true")
     p.add_argument("command", nargs=argparse.REMAINDER)
     args = p.parse_args()

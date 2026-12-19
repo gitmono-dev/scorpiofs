@@ -109,6 +109,45 @@ the seed. Corrupt seals fail closed. Ordinary operation does not need sudo.
 The existing opt-in `--metacopy` helper requires noninteractive mount privileges
 for private output overlays only.
 
+### Single-pass seed copy on low-I/O storage
+
+For trusted, same-user Linux build bases on filesystems without reflinks,
+add `--low-io-seed` to `update_worktrees.py --build ...`. This only affects
+the first detached producer copy and recovery when a rolling copy is missing.
+The default remains `cp -a --reflink=auto` after verification. Keep the
+default for reflink-capable storage unless measurements favor streaming.
+
+The opt-in path hashes each distinct regular file once while writing a
+private copy. It uses the existing seal order and digest format, recreates
+internal hard links only within the copy, preserves modes, times and ordinary
+extended attributes, and restores directory metadata after the children.
+It does not reproduce ownership across users. Unsupported file types, overlay
+attributes, external hard links, copy errors and a seal mismatch abort before
+the producer starts. Temporary files belong to the unpublished work directory.
+The producer and final verification passes are unchanged. The new copy is
+serial even when `--verify-jobs` requests parallel read-only verification.
+
+When detaching, `seed_prepare_s` covers verification, copying and disk accounting.
+`seed_copy_fused` identifies the method. `seed_stream_bytes` counts source file
+bytes hashed by the streaming method, once per inode. `seed_copy_bytes` still
+uses allocated blocks measured by `du` after copying. None of these counters
+alone measures device traffic.
+
+To compare on the target device, supply an existing trusted seed, its recorded
+seal and a private scratch directory outside the seed with room for a full copy.
+
+```sh
+python3 -B script/bench_seed_copy.py --base "$base" --artifact "$artifact" \
+  --expected-seal "$base_sha256" --parent "$scratch" --rounds 3
+```
+
+The comparison alternates methods, verifies each result outside the timed
+window and removes its private copy. Linux `/proc/self/io` includes waited-for
+children. `rchar` counts logical read bytes, while `read_bytes` measures
+storage reads charged to the process. Cache hits can drive the latter to zero.
+The benchmark does not flush caches or wait for durable writes. WSL counters
+describe guest activity and cannot establish physical host HDD performance.
+
 ## Buck2 and Orion2
 
 For local Buck projects, include the root configuration, rules, toolchains,

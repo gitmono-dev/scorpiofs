@@ -135,6 +135,12 @@ class Integration(unittest.TestCase):
         self.assertEqual(pointer.read_bytes(), saved)
 
     def test_rolling_producer_never_mutates_seed_or_commits_failure(self):
+        self.rolling_build([])
+
+    def test_stream_seed_and_recover(self):
+        self.rolling_build(["--low-io-seed"])
+
+    def rolling_build(self, options):
         from shutil import which
         tool = str(Path(which("python3")).resolve())
         seed = self.dir / "seed"
@@ -155,7 +161,7 @@ class Integration(unittest.TestCase):
         first = original.read_bytes()
         conf = self.dir / "config"
         conf.write_text(json.dumps(dict(seed=config, producer=producer, tools=[tool])))
-        extra = ["--build", conf]
+        extra = ["--build", conf, *options]
         check = ("out=Path(os.environ['CARGO_TARGET_DIR'])/'artifact';"
                  "assert out.read_bytes()==Path('a').read_bytes();"
                  "out.write_text('private')")
@@ -166,12 +172,31 @@ class Integration(unittest.TestCase):
         self.file.write_text("modified")
         os.utime(self.file, (0, 0))
         self.update_tree()
-        self.assertTrue(self.invoke(check, extra=extra)["producer"])
+        if options:
+            # An invalid seed must stop before even a successful producer
+            # could overwrite the damaged file and conceal the mismatch.
+            ptr = self.state / "current"
+            before = ptr.read_bytes()
+            st = original.stat()
+            original.write_bytes(b"!" * len(first))
+            os.utime(original, ns=(st.st_atime_ns, st.st_mtime_ns))
+            self.assertIn("untrusted build output", self.invoke(check, 1, extra))
+            self.assertEqual(ptr.read_bytes(), before)
+            self.assertFalse((self.state / "rolling").exists())
+            original.write_bytes(first)
+            os.utime(original, ns=(st.st_atime_ns, st.st_mtime_ns))
+        update = self.invoke(check, extra=extra)
+        if options:
+            self.assertEqual(update["seed_stream_bytes"], len(first))
+        self.assertTrue(update["producer"])
+        self.assertEqual(update["seed_copy_fused"], bool(options))
         ptr = self.state / "current"
         before = ptr.read_bytes()
         self.invoke("raise RuntimeError('failed consumer')", 1, extra)
         self.assertEqual(ptr.read_bytes(), before)
-        self.assertTrue(self.invoke(check, extra=extra)["producer"])
+        update = self.invoke(check, extra=extra)
+        self.assertTrue(update["producer"])
+        self.assertEqual(update["seed_copy_fused"], bool(options))
         self.assertFalse(self.invoke(check, extra=extra)["producer"])
         self.assertEqual(original.read_bytes(), first)
         self.assertFalse(original.samefile(self.state / "rolling/artifact"))
