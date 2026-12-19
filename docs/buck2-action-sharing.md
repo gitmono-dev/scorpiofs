@@ -156,3 +156,10 @@ checks the revision and slot marker, and compares library hashes. Timing
 covers the synchronized worker phase, including tracing and output checks.
 The sample projects the relevant Rust crate into temporary Git trees.
 It does not time a full bootstrap or a distributed build.
+
+## Ordered Rust edit batches
+
+For a stable compiler plan with one changing common library and private
+entry points, see [Rust crate sessions](rustc-sessions.md). One local
+Buck2 action can process a series of edits and reuse the library while
+compiling independent executables in private output directories.

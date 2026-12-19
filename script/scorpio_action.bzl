@@ -57,3 +57,54 @@ def scorpio_action(name, runner, tool, inputs, args, env = {}, **kwargs):
         platform = read_root_config("scorpio", "platform", ""),
         **kwargs
     )
+
+
+def _session_impl(ctx):
+    out = ctx.actions.declare_output("session.zip")
+    cmd = cmd_args(
+        "/usr/bin/python3",
+        "-I",
+        "-B",
+        ctx.attrs.runner,
+        "--plan",
+        ctx.attrs.plan,
+        "--output",
+        out.as_output(),
+        "--cache",
+        ctx.attrs.cache,
+        "--scope",
+        ctx.attrs.scope,
+        "--platform",
+        ctx.attrs.platform,
+        "--policy",
+        ctx.attrs.policy,
+    )
+    cmd.add(cmd_args(hidden = ctx.attrs.modules))
+    ctx.actions.run(cmd, category = "scorpio_rustc_session", local_only = True)
+    return [DefaultInfo(default_output = out)]
+
+_session = rule(
+    impl = _session_impl,
+    attrs = {
+        "cache": attrs.string(),
+        "modules": attrs.list(attrs.source()),
+        "plan": attrs.source(),
+        "platform": attrs.string(),
+        "policy": attrs.string(),
+        "runner": attrs.source(),
+        "scope": attrs.string(),
+    },
+)
+
+def scorpio_rustc_session(name, plan, runner = "rustc_batch.py", modules = ["crate_session.py", "build_action.py"]):
+    """One private, ordered edit series in a verified local build view."""
+    _session(
+        name = name,
+        plan = plan,
+        runner = runner,
+        modules = modules,
+        policy = read_root_config("scorpio", "policy", "always"),
+        cache = read_root_config("scorpio", "cache", ""),
+        scope = read_root_config("scorpio", "scope", ""),
+        platform = read_root_config("scorpio", "platform", ""),
+    )
