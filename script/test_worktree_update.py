@@ -198,7 +198,12 @@ exit "$status"
     def test_private_layers_reset_on_producer_change(self):
         self.rolling_build([], persist=True)
 
-    def rolling_build(self, options, persist=False):
+    @unittest.skipUnless(Path("/dev/shm").is_dir(), "requires tmpfs")
+    def test_idle_restore_and_producer_invalidation(self):
+        with tempfile.TemporaryDirectory(dir="/dev/shm") as tmp:
+            self.rolling_build([], persist=True, tmpfs=Path(tmp))
+
+    def rolling_build(self, options, persist=False, tmpfs=None):
         from shutil import which
         tool = str(Path(which("python3")).resolve())
         seed = self.dir / "seed"
@@ -224,7 +229,11 @@ exit "$status"
                  "assert out.read_bytes()==Path('a').read_bytes();"
                  "out.write_text('private')")
         if persist:
-            layers = self.dir / "layers"
+            if tmpfs:
+                store = self.dir / "store"
+                store.mkdir(mode=0o700)
+                extra.extend(["--tmpfs-upper", tmpfs, "--layer-store", store])
+            layers = (tmpfs or self.dir) / "layers"
             layers.mkdir(mode=0o700)
             extra.extend(["--private-layers", layers, "--workspace-id", "left",
                           "--workspace-id", "right", "--layer-profile", "test",
@@ -234,11 +243,25 @@ exit "$status"
         cold = self.invoke(check, extra=extra)
         self.assertFalse(cold["producer"])
         self.assertEqual(cold["layers"]["restored"], 0)
+        def evict():
+            for ready in layers.glob("*/ready"):
+                os.utime(ready, (100, 100))
+            raw = subprocess.check_output([
+                sys.executable, "-B", Path(__file__).with_name("idle_layers.py"),
+                "--private-layers", layers, "--layer-store", store, "--once",
+            ])
+            self.assertEqual(json.loads(raw)["spilled"], 2)
+
+        if tmpfs:
+            evict()
         (self.src / "unselected").write_text("ignored")
         self.update_tree()
         hit = self.invoke(check, extra=extra)
         self.assertFalse(hit["producer"])
         self.assertEqual(hit["layers"]["restored"], 2 if persist else 0)
+        if tmpfs:
+            self.assertEqual(hit["layers"]["disk_restored"], 2)
+            evict()
         self.file.write_text("modified")
         os.utime(self.file, (0, 0))
         self.update_tree()

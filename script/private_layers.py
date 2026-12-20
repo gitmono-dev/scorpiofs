@@ -7,7 +7,11 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import tempfile
+import time
+
+import layer_archive
 
 from build_policy import private_dir
 import upper_storage
@@ -15,6 +19,8 @@ import upper_storage
 
 def options(parser):
     upper_storage.options(parser)
+    parser.add_argument("--layer-store", type=Path,
+                        help="private disk store shared with the idle layer monitor")
     parser.add_argument("--private-layers", type=Path, help="existing private local cache")
     parser.add_argument("--workspace-id", action="append", default=[],
                         help="stable private workspace identity in slot order, repeat for each slot")
@@ -25,6 +31,16 @@ def options(parser):
 
 def validate(args, parent, base_cache):
     parent = upper_storage.validate(args, parent, base_cache)
+    if args.layer_store is not None:
+        if not args.tmpfs_upper or not args.private_layers:
+            raise ValueError("--layer-store requires tmpfs upper and private layers")
+        store_id(args.private_layers, args.layer_store)
+        args.layer_store = args.layer_store.resolve(strict=True)
+        for part in (args.source, base_cache, getattr(args, "state", None)):
+            if part is not None:
+                other = Path(part).resolve(strict=True)
+                if args.layer_store.is_relative_to(other) or other.is_relative_to(args.layer_store):
+                    raise ValueError("keep disk layers separate from source, state and base")
     if args.private_layers is None:
         if args.workspace_id or args.layer_profile or args.incremental_dir:
             raise ValueError("layer options require --private-layers")
@@ -68,7 +84,7 @@ def directories(root, relative, create=False):
     return path
 
 
-def inspect(root):
+def inspect(root, *, tiered=False):
     """Hash regular files, hard-link topology and kernel whiteouts."""
     seen, links, expected = {}, Counter(), Counter()
     records = []
@@ -79,6 +95,9 @@ def inspect(root):
         for p in sorted(folder.iterdir()):
             st = p.lstat()
             path = str(p.relative_to(root))
+            if tiered:
+                for key in sorted(os.listxattr(p, follow_symlinks=False)):
+                    records.append((path, "xattr", key, os.getxattr(p, key, follow_symlinks=False).hex()))
             identity = (st.st_dev, st.st_ino)
             if identity not in seen:
                 size += st.st_blocks * 512
@@ -110,6 +129,37 @@ def inspect(root):
     return fingerprint(records), size
 
 
+def store_id(root, store):
+    private_dir(root)
+    private_dir(store)
+    upper_storage.mount_id(root)
+    kind = subprocess.check_output(
+        ["/usr/bin/findmnt", "-rn", "-o", "FSTYPE", "-T", store], text=True).strip()
+    if kind not in ("ext4", "xfs", "btrfs"):
+        raise ValueError("expected a local ext4, xfs or btrfs layer store")
+    st = store.stat()
+    return fingerprint(["idle-v1", os.geteuid(), st.st_dev, st.st_ino])
+
+
+def lock_dir(stack, slot, wait=False):
+    slot.mkdir(mode=0o700, exist_ok=True)
+    private_dir(slot)
+    fd = os.open(slot, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    stack.callback(os.close, fd)
+    fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+
+
+def verify(ready, key, *, tiered=True):
+    private_dir(ready)
+    data = ready / "data"
+    private_dir(data)
+    seal = ready / "seal"
+    if (not stat.S_ISREG(seal.lstat().st_mode) or seal.stat().st_size != 64
+            or seal.read_text() != fingerprint([key, inspect(data, tiered=tiered)[0]])):
+        raise ValueError("private incremental seal mismatch")
+    return seal.read_text()
+
+
 @contextmanager
 def lease(args, work, base, binding):
     """Move deltas out of the cache before mounting. Failure leaves a cold slot."""
@@ -122,32 +172,39 @@ def lease(args, work, base, binding):
     st = base.stat()
     context = ["scorpio-private-v1", binding, st.st_dev, st.st_ino, args.metacopy,
                args.layer_profile, sorted(args.incremental_dir), list(os.uname())]
+    store = getattr(args, "layer_store", None)
+    if store:
+        identity = store_id(args.private_layers, store)
+        context.append(identity)
+        metrics.update(disk_restored=0, archive_bytes=0, restore_s=0.0)
     with ExitStack() as stack:
-        slots = []
-        for i, name in enumerate(args.workspace_id):
-            slot = args.private_layers / fingerprint([context, name])
-            slot.mkdir(mode=0o700, exist_ok=True)
-            private_dir(slot)
-            fd = os.open(slot, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            stack.callback(os.close, fd)
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            slots.append((slot, work / str(i) / "out"))
+        slots = [(args.private_layers / fingerprint([context, name]), work / str(i) / "out")
+                 for i, name in enumerate(args.workspace_id)]
+        if store:
+            # One order across clients and monitors. An activation waits for a
+            # concurrent spill, even after the tmpfs itself has been replaced.
+            for slot, _ in sorted(slots):
+                lock_dir(stack, store / slot.name, wait=True)
+        for slot, _ in slots:
+            lock_dir(stack, slot)
         for slot, upper in slots:
             ready = slot / "ready"
-            if not os.path.lexists(ready):
+            cold = store / slot.name if store else None
+            hot = os.path.lexists(ready)
+            if not hot and (not cold or not os.path.lexists(cold / "archive")):
                 continue
-            private_dir(ready)
-            data = ready / "data"
-            private_dir(data)
-            seal = ready / "seal"
-            if (not stat.S_ISREG(seal.lstat().st_mode) or seal.stat().st_size != 64
-                    or seal.read_text() != fingerprint([slot.name, inspect(data)[0]])):
-                raise ValueError("private incremental seal mismatch")
-            # Never remount an in-use upper after a controller crash.
-            # A single controller can restore the same slot in successive
-            # batches. Discard the empty parents and old seal after each lease.
+            start = time.monotonic()
             scratch = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=work)))
-            old = ready.rename(scratch / "restored")
+            old = scratch / "restored"
+            if hot:
+                verify(ready, slot.name, tiered=bool(store))
+                ready.rename(old)
+            else:
+                # Restore to an unmounted private tree. Keep the disk copy on
+                # failure, including ENOSPC or a later failed consumer.
+                metrics["archive_bytes"] += layer_archive.restore(cold, old)
+                verify(old, slot.name)
+                metrics["disk_restored"] += 1
             upper.mkdir(parents=True, exist_ok=True)
             for path in args.incremental_dir:
                 src = directories(old / "data", path)
@@ -155,6 +212,8 @@ def lease(args, work, base, binding):
                     parent = directories(upper, Path(path).parent, True)
                     src.rename(parent / src.name)
             metrics["restored"] += 1
+            if store:
+                metrics["restore_s"] += time.monotonic() - start
 
         yield metrics
 
@@ -173,10 +232,19 @@ def lease(args, work, base, binding):
                     src.rename(parent / src.name)
             if not any(data.iterdir()):
                 continue
-            digest, size = inspect(data)
+            digest, size = inspect(data, tiered=bool(store))
             (stage / "seal").write_text(fingerprint([slot.name, digest]))
             metrics["bytes"] += size
             pending.append((stage, slot))
         for stage, slot in pending:
+            if store:
+                (stage / "tier").write_text(identity)
+                os.utime(stage, None)
             stage.rename(slot / "ready")
             metrics["saved"] += 1
+        if store:
+            for slot, _ in slots:
+                cold = store / slot.name
+                if os.path.lexists(cold / "archive"):
+                    (cold / "archive").unlink()
+                    layer_archive.sync_dir(cold)

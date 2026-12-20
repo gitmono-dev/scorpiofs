@@ -256,7 +256,7 @@ For trusted local builds, add these options to a two-workspace invocation of
 ```
 
 * Use an existing private mode-0700 directory on the same mount as the
-  consumer upper. With tmpfs the deltas last only until unmount or reboot.
+  consumer upper. A tmpfs-only cache lasts until unmount or reboot.
   Keep it separate from the source, shared build cache and action cache.
   Never give untrusted workers the same UID or access to this directory.
   Each workspace ID must be unique in the batch. Use stable, authorized IDs,
@@ -271,14 +271,18 @@ For trusted local builds, add these options to a two-workspace invocation of
   the selected private OverlayFS deltas survive. No Cargo fingerprints,
   full build directories, writable sibling state or linked binaries are shared.
   Changes to the base never replay a stale Upper over new build outputs.
-* A nonblocking exclusive lease protects each identity. Before mounting, the
+* For automatic disk spill add `--layer-store DIR` and run the
+  [idle monitor](../docs/tmpfs-upper.md#automatic-idle-spill-and-restore)
+  with the same pool and store. Tiered builds wait for disk slot locks
+  in key order. A restored disk archive survives a failed consumer.
+* A nonblocking exclusive hot lease protects each identity. Before mounting, the
   controller checks the saved content and link structure and moves that state
   out of the cache. It rejects corruption, symlinks and external data links.
   Kernel deletion markers survive. Wait for all child processes to exit.
   After a successful group and base verification, the controller seals and
   renames the next generation into place per workspace. A failed or killed
   run may leave cold slots and unreferenced files. There is no multi-slot
-  transaction, power-loss guarantee or automatic eviction. Quiesce all users
+  transaction, power-loss guarantee or automatic archive expiry. Quiesce all users
   before removing obsolete entries.
 * See `batch_results[].layers` or the update result's `layers` for the
   restored and saved slot counts and the estimated retained data blocks in

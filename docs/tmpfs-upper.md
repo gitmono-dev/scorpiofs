@@ -62,10 +62,75 @@ mount IDs cannot be used for this transfer. A disk cache cannot be moved
 across devices by simply copying an Upper. Whiteouts, links and metadata
 carry overlay semantics.
 
-The private deltas can survive separate invocations for the life of this
-pool. They disappear when it is unmounted or the machine reboots. Keep
+Without a disk tier the private deltas can survive separate invocations
+for the life of this pool. They disappear when it is unmounted or the machine reboots. Keep
 using disk mode for incremental persistence across a reboot. Plan for old
 profiles to accumulate until operators remove them with all clients idle.
+
+## Automatic idle spill and restore
+
+For long-lived builders run one foreground monitor as the **ordinary build
+user**. Use one dedicated pair of directories for a trusted pool. Keep them
+out of the repository, build base, state, log and action cache. Do not share
+the same disk directory between different live pools. Prepare the tmpfs
+pool as above. On a local ext4, XFS or Btrfs volume create the store once.
+
+```sh
+store="$HOME/.cache/scorpio/rustc-idle"
+mkdir -p -m 700 "$store"
+python3 -B script/idle_layers.py --private-layers "$pool/layers" \
+    --layer-store "$store" --idle-seconds 900 --poll-seconds 30
+```
+
+Supervise this process for the lifetime of the pool. With `--once` it scans
+once and returns nonzero on a spill error. The controller never starts a
+detached daemon. Without a monitor it can still read existing archives.
+Stop the monitor and consumers before unmounting. Neither a shutdown hook
+nor a system service is installed.
+
+Use the same directories in the existing shared build command before
+the command separator. For example, add these options for two forks.
+
+```sh
+--tmpfs-upper "$pool/views" --tmpfs-min-free 8589934592 \
+--private-layers "$pool/layers" --layer-store "$store" \
+--workspace-id fork-a --workspace-id fork-b \
+--layer-profile "$pinned_consumer_recipe" \
+--incremental-dir x86_64-unknown-linux-gnu/stage1-rustc/x86_64-unknown-linux-gnu/release/incremental
+```
+
+* The monitor considers only sealed, unleased slots from that store. The
+  idle clock starts when the controller publishes the successful slot. A
+  running build holds the lease even between edits. A different recipe,
+  base, workspace identity, device or store inode starts a different slot.
+  The first run after opting in starts cold. Keep one stable, authorized
+  ID per workspace and pin the consumer inputs as described in the README.
+* A scan skips locked slots. The monitor checks the seal and writes a
+  compressed archive on the disk volume. It binds the checksum to the slot,
+  syncs the file, replaces the archive atomically and syncs its directory
+  and parent before retiring the tmpfs copy. The age uses wall clock time.
+  A clock adjustment can affect scheduling. A steady workload may keep
+  many slots resident. This policy enforces no hard memory or disk quota.
+* The next controller waits for any in-progress transfer and unpacks into
+  private, unmounted scratch. It verifies the archive and reconstructed
+  seal before invoking a consumer. A successful group replaces the hot
+  state and removes its old archive. The archive survives a restore error
+  or a failed consumer. There is no long-term backup of **active** slots.
+  Reboot, a failed hot build or an interrupted transfer may leave a cold
+  slot or a temporary file. Clean up obsolete profiles only while idle.
+* Only the configured incremental deltas move. Hard links, nanosecond
+  modification times, regular modes, sparse data extents, OverlayFS 0:0
+  whiteouts and user opaque directory flags are supported. The monitor
+  uses SEEK_DATA and SEEK_HOLE for sparse files. Unknown xattrs stop eviction
+  and leave the hot copy in place. A kernel that forbids reconstructing
+  whiteouts can refuse reactivation. The monitor logs per-slot errors.
+  Trusted private directories are required. Checksums detect damage but
+  provide no authentication against a malicious user with write access.
+* JSON events include `spilled`, `archived_bytes`, `busy`, `errors` and
+  scan `seconds`. The controller reports `disk_restored`, `archive_bytes`
+  and `restore_s` under `layers`. Restore time covers loading and checking
+  the selected hot and disk slots, excluding lock waits. An archive hit
+  does not guarantee that rustc will reuse any particular query.
 
 ## Sizing and capacity
 

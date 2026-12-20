@@ -313,7 +313,7 @@ else:
             self.assertEqual((self.root / str(i)).read_text(), str(os.getuid()))
         self.assertFalse(list(self.root.glob("scorpio-batch-*")))
 
-    def run_tmpfs(self, extra):
+    def run_tmpfs(self, extra, store=None):
         pool = tempfile.TemporaryDirectory(dir="/dev/shm")
         self.addCleanup(pool.cleanup)
         tmp = Path(pool.name)
@@ -342,7 +342,14 @@ if sys.argv[2] == "after":
         cold = self.cached(*flags)
         self.assertEqual(cold["cache_status"], "published")
         self.assertEqual((self.root / "prev0").read_text(), "cold")
+        if store:
+            from idle_layers import sweep
+            for ready in layers.glob("*/ready"):
+                os.utime(ready, (100, 100))
+            self.assertEqual(sweep(layers, store, 120)["spilled"], 2)
         resumed = self.cached(*flags, "--batches", "2")
+        if store:
+            self.assertEqual([b["layers"]["disk_restored"] for b in resumed["batch_results"]], [2, 0])
         self.assertEqual(resumed["cache_status"], "hit")
         self.assertEqual(resumed["cache_key"], cold["cache_key"])
         for sample in resumed["batch_results"]:
@@ -355,6 +362,12 @@ if sys.argv[2] == "after":
         self.assertEqual(list(tmp.iterdir()), [layers])
         self.assertEqual((self.root / "cold").read_text().count("built"), 1)
         self.assertEqual((self.src / "input").read_bytes(), b"base")
+
+    @unittest.skipUnless(Path("/dev/shm").is_dir(), "requires tmpfs")
+    def test_tmpfs_idle_reactivation(self):
+        store = self.root / "store"
+        store.mkdir(mode=0o700)
+        self.run_tmpfs(["--layer-store", store], store)
 
     @unittest.skipUnless(Path("/dev/shm").is_dir(), "requires tmpfs")
     def test_tmpfs_consumers_with_disk_base(self):
