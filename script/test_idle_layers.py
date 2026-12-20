@@ -171,3 +171,42 @@ class IdleLayers(unittest.TestCase):
             self.assertEqual(graph.stat().st_blocks, blocks)
             self.assertLess(blocks * 512, 5 << 20)
             self.assertEqual(graph.read_bytes()[3 << 20:][:5], b"graph")
+
+    def test_adaptive_skips_young_and_locked_then_stops_at_low(self):
+        from test_memory_pressure import policy
+        self.args.workspace_id = ["a", "b", "c", "d"]
+        self.seed()
+        young, locked, oldest, newer = sorted(self.pool.glob("*/ready"))
+        os.utime(young, None)
+        os.utime(locked, (1, 1))
+        os.utime(oldest, (2, 2))
+        os.utime(newer, (3, 3))
+        pressure = policy()
+        with ExitStack() as stack:
+            layers.lock_dir(stack, locked.parent)
+            samples = [dict(pool=85), dict(pool=61), dict(pool=52)]
+            with patch("memory_pressure.sample", side_effect=samples):
+                report = idle_layers.sweep(self.pool, self.store, 60, pressure=pressure)
+        self.assertEqual((report["spilled"], report["busy"]), (1, 1))
+        self.assertFalse(report["pressure"])
+        self.assertFalse(oldest.exists())
+        self.assertTrue(young.exists() and locked.exists() and newer.exists())
+        with patch("memory_pressure.sample", return_value=dict(pool=95)):
+            idle_layers.sweep(self.pool, self.store, 60, pressure=pressure)
+        self.assertTrue(young.exists())
+
+    def test_no_pressure_and_max_idle_with_paced_archive(self):
+        from test_memory_pressure import policy
+        from write_budget import WriteBudget
+        self.seed()
+        pressure = policy()
+        with patch("memory_pressure.sample", return_value=dict(host=32, pool=15)):
+            self.assertEqual(idle_layers.sweep(self.pool, self.store, 60,
+                                               pressure=pressure)["spilled"], 0)
+            result = idle_layers.sweep(self.pool, self.store, 60, pressure=pressure,
+                                       max_idle=120, budget=WriteBudget(2))
+        self.assertEqual(result["written_bytes"], result["archived_bytes"] + 32)
+        self.assertEqual(result["spilled"], 1)
+        with self.lease() as m:
+            self.assertEqual(m["disk_restored"], 1)
+            self.assertEqual((self.inc() / "graph").read_text(), "fork-A")

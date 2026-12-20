@@ -8,6 +8,8 @@ from pathlib import Path
 import stat
 import tempfile
 
+from write_budget import ArchiveWriter
+
 MAGIC = b"scorpio-idle-v1\0"
 OPAQUE = "user.overlay.opaque"
 
@@ -166,20 +168,21 @@ def sync_dir(path):
         os.close(fd)
 
 
-def publish(ready, cold, seal):
+def publish(ready, cold, seal, *, budget=None):
     # Publish one checksummed object. Keep hot data until both renames and
     # the directory entry for a newly created disk slot are durable.
     with tempfile.TemporaryDirectory(dir=cold) as tmp:
         target = Path(tmp) / "archive"
         with target.open("x+b") as f:
-            f.write(bytes(32))
-            with gzip.GzipFile(filename="", fileobj=f, mode="wb", compresslevel=1, mtime=0) as z:
+            dst = ArchiveWriter(f, budget) if budget else f
+            dst.write(bytes(32))
+            with gzip.GzipFile(filename="", fileobj=dst, mode="wb", compresslevel=1, mtime=0) as z:
                 write_record(z, seal)
                 pack(ready / "data", z)
             f.seek(32)
             value = checksum(f, cold.name)
             f.seek(0)
-            f.write(value)
+            dst.write(value)
             f.flush()
             os.fsync(f.fileno())
         os.replace(target, cold / "archive")

@@ -132,6 +132,63 @@ the command separator. For example, add these options for two forks.
   the selected hot and disk slots, excluding lock waits. An archive hit
   does not guarantee that rustc will reuse any particular query.
 
+### Adaptive eviction and paced writes
+
+The existing fixed idle timer stays the default. To keep private increments
+in memory while the pool and machine have room, run this monitor **instead
+of** the fixed timer. Use the same private paths as the build controller.
+
+```sh
+python3 -B script/idle_layers.py --private-layers "$pool/layers" \
+    --layer-store "$store" --idle-seconds 900 --poll-seconds 30 \
+    --adaptive --memory-high-percent 85 --memory-low-percent 75 \
+    --pool-high-percent 80 --pool-low-percent 65 --write-mib-s 12
+```
+
+Each completed build publishes a new timestamp. The monitor never evicts
+an active lease or a slot younger than `--idle-seconds`. Among eligible
+slots it tries the oldest first, takes the same nonblocking locks as the
+fixed policy and checks eligibility again. It samples three signals.
+
+| Signal | Pressure estimate |
+|---|---|
+| Host | 100 × (1 − MemAvailable / MemTotal) |
+| cgroup v2 | Maximum over the monitor's visible ancestry of (memory.current − inactive_file) / min(finite memory.high, memory.max), in percent |
+| tmpfs | Allocated or unavailable blocks / capacity, in percent |
+
+Run the monitor in the same cgroup as the workload, or a shared limited
+ancestor. A separate service in another subtree cannot see the builder's
+private limits. Unbounded cgroups and size-unlimited tmpfs mounts without
+a capacity are omitted. The host signal remains available. This estimate
+does not predict the next allocation, reclaim speed or OOM.
+
+Reaching any high watermark enables eviction. The monitor checks pressure
+after each transfer and stays active until every measured signal reaches
+its low watermark or below. Watermark pairs must satisfy
+`0 < low < high <= 100`. Keep the foreground monitor running to retain
+hysteresis across polls. Optional `--max-idle-seconds 86400` also expires
+very old slots under light load. Without it adaptive mode can keep them
+indefinitely. A one-shot scan has no previous pressure state. Monitor
+processes using this version take an exclusive lock on the pool directory.
+
+`--write-mib-s` works with either policy. It paces the compressed byte stream,
+including the header and final checksum rewrite, with one monotonic budget
+across all slots and scans of this monitor. No long-idle credit is saved.
+Each burst is limited to 64 KiB or one tenth of a second's budget, whichever
+is smaller, with a minimum of one byte. No limit is enabled by default.
+A low rate can extend the time an activation waits for a transfer already
+in progress. The OS can batch buffered writes at fsync. Metadata, journal
+traffic, other pools, compilers and restores are outside this byte limit.
+Measure the backing device before choosing the rate.
+
+Adaptive events include `initial` and `levels` percentages, `pressure`
+after the scan, and the existing counts. Limited writes add
+`written_bytes` and `throttle_s`. The latter is the time the monitor
+slept, not extra foreground wall time. The controller API and on-disk
+archive format are unchanged. To roll back, stop this monitor and restart
+the previous command on the same pool. The new options are unnecessary
+for reading existing archives.
+
 ## Sizing and capacity
 
 * Start with a measured peak under the target concurrency, include retained

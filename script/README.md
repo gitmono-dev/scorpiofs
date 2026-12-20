@@ -273,7 +273,9 @@ For trusted local builds, add these options to a two-workspace invocation of
   Changes to the base never replay a stale Upper over new build outputs.
 * For automatic disk spill add `--layer-store DIR` and run the
   [idle monitor](../docs/tmpfs-upper.md#automatic-idle-spill-and-restore)
-  with the same pool and store. Tiered builds wait for disk slot locks
+  with the same pool and store. For pressure-based selection and a shared
+  archive write budget, see [adaptive eviction](../docs/tmpfs-upper.md#adaptive-eviction-and-paced-writes).
+  Tiered builds wait for disk slot locks
   in key order. A restored disk archive survives a failed consumer.
 * A nonblocking exclusive hot lease protects each identity. Before mounting, the
   controller checks the saved content and link structure and moves that state
