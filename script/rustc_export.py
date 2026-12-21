@@ -14,7 +14,7 @@ if __name__ == "__main__" and sys.flags.isolated:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import build_action as action
-from crate_session import CrateStore, stamp
+from crate_session import CrateStore, stamp, unpack
 
 
 def component(name):
@@ -39,12 +39,8 @@ def export(store, results, target, index, dest, name):
                 or not re.fullmatch("[a-f0-9]{64}", dep["key"])):
             raise ValueError("wrong trust scope, host or platform")
         root = action.private(store.root / "crates")
-        ready = action.private(action.private(root / dep["key"]) / "ready")
-        library = ready / component(dep["name"])
-        token = stamp(library)
-        if (json.loads((ready / "manifest").read_bytes())
-                != action.record(dep["key"], dep["sha256"], 0o400)):
-            raise ValueError("unexpected library manifest")
+        slot = action.private(root / dep["key"])
+        libname = component(dep["name"])
         stage = Path(tmp) / "pair"
         (stage / "bin").mkdir(parents=True)
         (stage / "lib").mkdir()
@@ -55,9 +51,20 @@ def export(store, results, target, index, dest, name):
         if action.digest(exe) != row["leaf"]["sha256"]:
             raise ValueError("invalid executable")
         exe.chmod(0o700)
-        action.copy_out(library, stage / "lib" / library.name, dep["sha256"], 0o600)
-        if stamp(library) != token:
-            raise ValueError("library changed during export")
+        output = stage / "lib" / libname
+        if os.path.lexists(slot / "ready"):
+            ready = action.private(slot / "ready")
+            library = ready / libname
+            token = stamp(library)
+            if (json.loads((ready / "manifest").read_bytes())
+                    != action.record(dep["key"], dep["sha256"], 0o400)):
+                raise ValueError("unexpected library manifest")
+            action.copy_out(library, output, dep["sha256"], 0o600)
+            if stamp(library) != token:
+                raise ValueError("library changed during export")
+        else:
+            unpack(slot, libname, output, dep["sha256"])
+            output.chmod(0o600)
         (stage / "receipt.json").write_text(json.dumps(row))
         stage.rename(dest)
 

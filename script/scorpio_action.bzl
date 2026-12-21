@@ -79,6 +79,8 @@ def _session_impl(ctx):
         "--policy",
         ctx.attrs.policy,
     )
+    if ctx.attrs.crate_tmpfs:
+        cmd.add("--crate-tmpfs", ctx.attrs.crate_tmpfs)
     cmd.add(cmd_args(hidden = ctx.attrs.modules))
     ctx.actions.run(cmd, category = "scorpio_rustc_session", local_only = True)
     return [DefaultInfo(default_output = out)]
@@ -87,6 +89,7 @@ _session = rule(
     impl = _session_impl,
     attrs = {
         "cache": attrs.string(),
+        "crate_tmpfs": attrs.string(),
         "modules": attrs.list(attrs.source()),
         "plan": attrs.source(),
         "platform": attrs.string(),
@@ -103,6 +106,7 @@ def scorpio_rustc_session(name, plan, runner = "rustc_batch.py", modules = ["cra
         plan = plan,
         runner = runner,
         modules = modules,
+        crate_tmpfs = read_root_config("scorpio", "crate_tmpfs", ""),
         policy = read_root_config("scorpio", "policy", "always"),
         cache = read_root_config("scorpio", "cache", ""),
         scope = read_root_config("scorpio", "scope", ""),

@@ -127,3 +127,35 @@ The second command needs an absolute Buck2 path, Git, rustc, an ordinary
 Linux user, mount and user namespaces and OverlayFS. It checks two
 simultaneous views, three edits per view, exactly two library producers,
 six private binaries and exports that work after both views have exited.
+
+## Optional shared crate hot storage
+
+For short-lived trusted build pools, pass `--crate-tmpfs DIR` to
+`buck2_view.py` alongside the three action-cache options. The local
+`scorpio_rustc_session` rule forwards this setting to `rustc_batch.py`.
+Without the option, the normal publication format and disk path continue
+to work. Keep the action cache and results on persistent storage.
+
+Use a separate, already mounted bounded tmpfs, owned by the build user,
+mode 0700. Shared libraries need an executable mount. Every participant
+must see the same absolute paths and use the same scope, cache and
+toolchain pins. Enabling the option does not change a dependency key or
+share incremental directories, final executables or writable outputs.
+
+A producer copies a verified library into an isolated temporary directory,
+seals it read-only, and atomically publishes it in the hot pool. Consumers
+can use it while a worker writes a compressed checkpoint under the same
+per-key disk lock. A successful session waits for all of its checkpoints
+before publishing its archive. On a full tmpfs during publication, it
+can publish on disk using the same producer output. Existing raw entries
+continue to work without migration. The pool is bounded by the mount,
+with no automatic deletion of live libraries. Size it for the libraries
+needed concurrently. Quiesce the clients before unmounting or reclaiming it.
+
+With an empty pool, the first reader checks the compressed record and
+the restored SHA-256, then atomically publishes the recovered library.
+`rustc_export.py` can export directly from compressed storage with no
+hot pool. It verifies the scope and exact library digest from the selected
+receipt before publishing the private pair. Use the updated export tool
+for compressed entries. For local recovery keep the disk cache, session archive and receipts.
+The existing immutable runtime dependencies must still be available.

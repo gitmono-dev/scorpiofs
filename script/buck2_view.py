@@ -18,6 +18,7 @@ def main():
     p.add_argument("--results", type=Path, required=True,
                    help="private, fresh invocation directory outside the source")
     p.add_argument("--action-cache", type=Path, help="private local cache for scorpio_action rules")
+    p.add_argument("--crate-tmpfs", type=Path, help="private bounded tmpfs for shared Rust crates")
     p.add_argument("--action-policy", choices=("always", "adaptive"), default="always")
     p.add_argument("--action-scope", help="trusted principal, project and sharing policy")
     p.add_argument("--action-platform", help="pinned toolchain and external dependency identity")
@@ -48,6 +49,17 @@ def main():
                      ("platform", args.action_platform)):
             options += ["-c", f"scorpio.{k}={v}"]
         options += ["-c", f"scorpio.policy={args.action_policy}"]
+        if args.crate_tmpfs:
+            hot = args.crate_tmpfs
+            if (not hot.is_absolute() or hot.resolve(strict=True) != hot
+                    or not re.fullmatch(r"[A-Za-z0-9_.+/-]+", str(hot))
+                    or not hot.is_dir() or hot.stat().st_uid != os.getuid()
+                    or hot.stat().st_mode & 0o077 or hot.is_relative_to(Path.cwd())
+                    or results.is_relative_to(hot) or hot.is_relative_to(results)):
+                p.error("provide a separate private directory for shared crates")
+            options += ["-c", f"scorpio.crate_tmpfs={hot}"]
+    elif args.crate_tmpfs:
+        p.error("crate tmpfs requires an action cache")
     elif args.action_policy == "adaptive":
         p.error("adaptive policy requires an action cache")
     attempt = "scorpio-" + uuid.uuid4().hex

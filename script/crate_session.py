@@ -3,7 +3,9 @@
 Use inside an exclusive, already verified build_view. The caller owns the
 complete closure of immutable inputs and the explicit, fixed compiler plan.
 """
+import errno
 import fcntl
+import gzip
 import hashlib
 import json
 import os
@@ -24,16 +26,118 @@ def stamp(path):
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
+def unpack(slot, name, dest, expected=None):
+    """Read a retained library into a new, unpublished destination."""
+    obj = slot / "packed"
+    token = stamp(obj)
+    with gzip.open(obj, "rb") as stream:
+        line = stream.readline(4096)
+        if not line.endswith(b"\n"):
+            raise ValueError("invalid compressed library header")
+        version, filename, length, record = json.loads(line)
+        sha = record["sha256"]
+        if (version != 1 or filename != name or type(length) is not int or length < 0
+                or record != action.record(slot.name, sha, 0o400)
+                or (expected is not None and sha != expected)):
+            raise ValueError("mismatched compressed library")
+        with dest.open("xb") as out:
+            remaining = length
+            while remaining:
+                buf = stream.read(min(remaining, 1 << 20))
+                if not buf:
+                    raise ValueError("truncated compressed library")
+                out.write(buf)
+                remaining -= len(buf)
+            if stream.read(1):
+                raise ValueError("trailing compressed library data")
+    if stamp(obj) != token or action.digest(dest) != sha:
+        raise ValueError("restored library failed verification")
+    return sha
+
+
+def checkpoint(slot, path, sha):
+    """One publisher per key. Readers may use a verified hot file meanwhile."""
+    fd = os.open(slot, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        packed = slot / "packed"
+        token = stamp(path)
+        header = [1, path.name, token[2], action.record(slot.name, sha, 0o400)]
+        if os.path.lexists(packed):
+            stamp(packed)
+            with gzip.open(packed, "rb") as f:
+                if f.readline(4096) != action.encode(header) + b"\n":
+                    raise ValueError("conflicting compressed library")
+            return
+        with tempfile.TemporaryDirectory(dir=slot) as tmp:
+            pending = Path(tmp) / "compressed"
+            h = hashlib.sha256()
+            with pending.open("xb") as raw:
+                with gzip.GzipFile(filename="", mode="wb", fileobj=raw,
+                                   mtime=0, compresslevel=1) as z, path.open("rb") as src:
+                    z.write(action.encode(header) + b"\n")
+                    for buf in iter(lambda: src.read(1 << 20), b""):
+                        h.update(buf)
+                        z.write(buf)
+                if h.hexdigest() != sha or stamp(path) != token:
+                    raise ValueError("crate changed during checkpoint")
+                raw.flush()
+                os.fchmod(raw.fileno(), 0o400)
+                os.fsync(raw.fileno())
+            pending.rename(packed)
+            os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def publish(slot, target, name, original, sha):
+    """Publish either the producer output or a checked cold restore."""
+    with tempfile.TemporaryDirectory(dir=target) as scratch:
+        stage = Path(scratch) / "next"
+        stage.mkdir(mode=0o700)
+        blob = stage / name
+        if original is None:
+            sha = unpack(slot, name, blob)
+        else:
+            shutil.copyfile(original, blob)
+            if action.digest(blob) != sha:
+                raise ValueError("crate changed during publication")
+        blob.chmod(0o400)
+        (stage / "manifest").write_bytes(action.encode(action.record(slot.name, sha, 0o400)))
+        stage.rename(target / "ready")
+    return sha
+
+
 class CrateStore:
     """Return a verified, read-only dependency path. Never lend it as an output."""
 
-    def __init__(self, cache, scope, platform):
+    def __init__(self, cache, scope, platform, *, tmpfs=None):
         if not scope or not platform or not cache.is_absolute():
             raise ValueError("expected a private cache, scope and platform")
         self.root = action.private(action.private(cache) / action.key(scope), True)
         self.context = ["scorpio-crate-v1", scope, platform, list(os.uname()),
                         os.geteuid(), os.getegid()]
         self.last = None
+        self.hot = None
+        if tmpfs is not None:
+            if not tmpfs.is_absolute() or tmpfs.resolve(strict=True) != tmpfs:
+                raise ValueError("expected an absolute, canonical crate tmpfs")
+            action.private(tmpfs)
+            cache = cache.resolve(strict=True)
+            if tmpfs.is_relative_to(cache) or cache.is_relative_to(tmpfs):
+                raise ValueError("separate crate tmpfs from the action cache")
+            kind = subprocess.check_output(
+                ["/usr/bin/findmnt", "-nro", "FSTYPE", "-T", tmpfs], text=True).strip()
+            st = os.statvfs(tmpfs)
+            if kind != "tmpfs" or not st.f_blocks:
+                raise ValueError("expected bounded tmpfs for crate storage")
+            info = self.root.stat()
+            pool = action.key(["hot-v1", str(cache), info.st_dev, info.st_ino, self.context])
+            self.hot = action.private(tmpfs / pool, True)
+
+    def persist(self, path, dep):
+        if self.hot and path.is_relative_to(self.hot):
+            checkpoint(self.root / "crates" / dep["key"], path, dep["sha256"])
 
     def require(self, recipe, name, produce):
         if Path(name).name != name or not name.endswith((".so", ".rlib", ".rmeta")):
@@ -47,35 +151,56 @@ class CrateStore:
 
         store = action.private(self.root / "crates", True)
         slot = action.private(store / key, True)
-        ready = slot / "ready"
-        path = ready / name
+        try:
+            hot = action.private(self.hot / key, True) if self.hot else None
+        except OSError as exc:
+            if exc.errno != errno.ENOSPC:
+                raise
+            hot = None
+        if hot and name.endswith(".so") and os.statvfs(hot).f_flag & os.ST_NOEXEC:
+            raise ValueError("a shared library needs an executable tmpfs")
+
+        def location():
+            if hot and os.path.lexists(hot / "ready"):
+                return hot
+            if os.path.lexists(slot / "ready"):
+                return slot
+            return None
+
+        target = location()
         start = time.monotonic()
         status = "hit"
         fd = os.open(slot, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            if not os.path.lexists(ready):
+            if not target:
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
                     status = "joined"
                     fcntl.flock(fd, fcntl.LOCK_EX)
+                target = location()
             wait = time.monotonic() - start
-            if not os.path.lexists(ready):
-                original = produce()
-                sha = action.digest(original)
-                with tempfile.TemporaryDirectory(dir=slot) as scratch:
-                    stage = Path(scratch) / "next"
-                    stage.mkdir(mode=0o700)
-                    blob = stage / name
-                    shutil.copyfile(original, blob)
-                    if action.digest(blob) != sha:
-                        raise ValueError("crate changed during publication")
-                    blob.chmod(0o400)
-                    (stage / "manifest").write_bytes(action.encode(action.record(key, sha, 0o400)))
-                    stage.rename(ready)
-                status = "executed"
+            if not target:
+                if os.path.lexists(slot / "packed"):
+                    original = sha = None
+                    status = "restored"
+                else:
+                    original = produce()
+                    sha = action.digest(original)
+                    status = "executed"
+                target = hot or slot
+                try:
+                    sha = publish(slot, target, name, original, sha)
+                except OSError as exc:
+                    if target == slot or exc.errno != errno.ENOSPC:
+                        raise
+                    # The producer ran once. Reuse its output if tmpfs fills.
+                    target = slot
+                    sha = publish(slot, slot, name, original, sha)
         finally:
             os.close(fd)
+        ready = target / "ready"
+        path = ready / name
         # Concurrent readers hash their own view outside the producer lock.
         action.private(ready)
         manifest = ready / "manifest"
@@ -108,8 +233,8 @@ class RustcSession:
                  leaf_env, common_files, adaptive=True, strip_debug=None):
         self.store = store
         self.src, self.out = src.resolve(strict=True), out.resolve(strict=True)
-        if (store.root.is_relative_to(self.src) or store.root.is_relative_to(self.out)
-                or self.src.is_relative_to(store.root) or self.out.is_relative_to(store.root)):
+        if any(root.is_relative_to(view) or view.is_relative_to(root)
+               for root in (store.root, store.hot) if root for view in (self.src, self.out)):
             raise ValueError("keep shared storage outside the private view")
         self.library = existing(self.out, library)
         self.leaf = existing(self.src, leaf)
@@ -142,9 +267,10 @@ class RustcSession:
     def check_tools(self):
         return [action.digest(p.resolve(strict=True)) for p in self.tools]
 
-    def build(self, common, leaf, dest):
+    def build(self, common, leaf, dest, *, on_dependency=None):
         if (common.keys() != self.common.keys() or os.path.lexists(dest)
-                or dest.resolve().is_relative_to(self.store.root)):
+                or dest.resolve().is_relative_to(self.store.root)
+                or (self.store.hot and dest.resolve().is_relative_to(self.store.hot))):
             raise ValueError("invalid source set or output destination")
         if self.pins != self.check_tools():
             raise ValueError("compiler or producer changed")
@@ -172,6 +298,8 @@ class RustcSession:
             return self.library
 
         lib, info = self.store.require([self.shared, inputs], self.library.name, produce)
+        if on_dependency:
+            on_dependency(lib, info)
         self.leaf.write_bytes(leaf)
         leaf_sha = action.digest(self.leaf)
         key = action.key(["scorpio-leaf-v1", self.store.context, self.plan, info["key"],

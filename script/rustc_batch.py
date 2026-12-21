@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Buck2 local session entry point for explicit Rust edit plans."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -24,7 +25,12 @@ def run(plan, store, output, adaptive, before=None, after=None):
     src = Path(recipe.pop("src"))
     out = Path(recipe.pop("out"))
     session = RustcSession(store, src, out, adaptive=adaptive, **recipe)
-    with tempfile.TemporaryDirectory(dir=output.parent) as scratch:
+    with tempfile.TemporaryDirectory(dir=output.parent) as scratch, ThreadPoolExecutor(1) as writer:
+        pending = {}
+        def schedule(lib, dep):
+            if store.hot and dep["key"] not in pending:
+                pending[dep["key"]] = writer.submit(store.persist, lib, dep)
+
         archive = Path(scratch) / "result.zip"
         manifest = []
         with zipfile.ZipFile(archive, "x") as z:
@@ -33,7 +39,8 @@ def run(plan, store, output, adaptive, before=None, after=None):
                     before(i)
                 exe = Path(scratch) / str(i)
                 inputs = {k: v.encode() for k, v in edit["common"].items()}
-                lib, receipt = session.build(inputs, edit["leaf"].encode(), exe)
+                lib, receipt = session.build(inputs, edit["leaf"].encode(), exe,
+                                             on_dependency=schedule)
                 check = edit["check"]
                 env = dict(session.env, **check.get("env", {}))
                 env["LD_LIBRARY_PATH"] = str(lib.parent) + ":" + plan["runtime_lib"]
@@ -50,6 +57,9 @@ def run(plan, store, output, adaptive, before=None, after=None):
                 if after:
                     after(i, exe, lib, receipt, result)
             z.writestr("manifest.json", json.dumps(manifest))
+        # Only release a receipt after its dependency survives tmpfs teardown.
+        for job in pending.values():
+            job.result()
         archive.replace(output)
 
 
@@ -59,9 +69,10 @@ def main(before=None, after=None):
         p.add_argument("--" + name, type=Path, required=True)
     p.add_argument("--scope", required=True)
     p.add_argument("--platform", required=True)
+    p.add_argument("--crate-tmpfs", type=Path)
     p.add_argument("--policy", choices=("adaptive", "always"), default="always")
     args = p.parse_args()
-    store = CrateStore(args.cache, args.scope, args.platform)
+    store = CrateStore(args.cache, args.scope, args.platform, tmpfs=args.crate_tmpfs)
     run(json.loads(args.plan.read_bytes()), store, args.output,
         args.policy == "adaptive", before, after)
 
