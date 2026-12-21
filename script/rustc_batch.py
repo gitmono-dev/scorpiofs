@@ -76,9 +76,11 @@ def main(before=None, after=None):
     p.add_argument("--scope", required=True)
     p.add_argument("--platform", required=True)
     p.add_argument("--crate-tmpfs", type=Path)
+    p.add_argument("--crate-casfs", type=Path)
     p.add_argument("--policy", choices=("adaptive", "always"), default="always")
     args = p.parse_args()
-    store = CrateStore(args.cache, args.scope, args.platform, tmpfs=args.crate_tmpfs)
+    store = CrateStore(args.cache, args.scope, args.platform, tmpfs=args.crate_tmpfs,
+                       casfs=args.crate_casfs)
     run(json.loads(args.plan.read_bytes()), store, args.output,
         args.policy == "adaptive", before, after)
 

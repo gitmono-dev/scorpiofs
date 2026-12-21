@@ -1,6 +1,7 @@
 """Immutable, scoped, flat pack references for large Rust library checkpoints."""
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+import errno
 import fcntl
 import hashlib
 import json
@@ -128,16 +129,80 @@ class Packs:
         return data
 
 
-def restore(slot, group, name, dest, expected):
+def _available_ranges(slot, group, name, live):
+    # The recent list is just a hint. A missing hot generation uses the durable pack.
+    recent = slot.parent.parent / "chunk-pools" / group / "recent"
+    refs = {}
+    try:
+        keys = _read(recent, 1024)
+    except (FileNotFoundError, ValueError):
+        return refs
+    if not isinstance(keys, list) or len(keys) > HISTORY:
+        return refs
+    for key in keys:
+        if not isinstance(key, str) or not HEX.fullmatch(key) or key == slot.name:
+            continue
+        try:
+            ready = action.private(action.private(live / key) / "ready")
+            source = ready / name
+            token = _seal(source)
+            _, size, rows = _manifest(slot.parent / key, group, name)
+        except (FileNotFoundError, ValueError):
+            continue
+        if token[2] == size:
+            offset = 0
+            for row in rows:
+                refs.setdefault((row[0], row[1]), (source, offset, token))
+                offset += row[1]
+    return refs
+
+
+def _send(target, hit, length, opened):
+    """Try CASFS splice operations. Never mix a partial transfer and a retry."""
+    path, offset, token = hit
+    stream = opened.get(path)
+    if stream is None:
+        try:
+            stream = path.open("rb", buffering=0)
+        except FileNotFoundError:
+            return False
+        opened[path] = stream
+        if _seal(path) != token:
+            raise ValueError("changed CASFS donor")
+    sent = 0
+    while sent < length:
+        try:
+            n = os.sendfile(target.fileno(), stream.fileno(), offset + sent, length - sent)
+        except OSError as exc:
+            if not sent and exc.errno in (errno.EINVAL, errno.ENOSYS, errno.EXDEV, errno.EOPNOTSUPP):
+                return False
+            raise
+        if not n:
+            raise ValueError("short CASFS transfer")
+        sent += n
+    return True
+
+
+def restore(slot, group, name, dest, expected, *, live=None):
     digest, _, rows = _manifest(slot, group, name, expected)
-    with Packs(slot.parent, group) as packs, dest.open("xb") as target:
-        for row in rows:
-            decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
-            data = decoder.decompress(packs.read(row), row[1] + 1)
-            if (not decoder.eof or decoder.unused_data or len(data) != row[1]
-                    or _sha(data) != row[0]):
-                raise ValueError("invalid library chunk")
-            target.write(data)
+    refs = _available_ranges(slot, group, name, live) if live else {}
+    opened = {}
+    try:
+        with Packs(slot.parent, group) as packs, dest.open("xb", buffering=0) as target:
+            for row in rows:
+                donor = refs.get((row[0], row[1]))
+                if donor and _send(target, donor, row[1], opened):
+                    continue
+                decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                data = decoder.decompress(packs.read(row), row[1] + 1)
+                if (not decoder.eof or decoder.unused_data or len(data) != row[1]
+                        or _sha(data) != row[0]):
+                    raise ValueError("invalid library chunk")
+                if target.write(data) != len(data):
+                    raise OSError(errno.EIO, "short library write")
+    finally:
+        for stream in opened.values():
+            stream.close()
     if action.digest(dest) != digest:
         raise ValueError("restored library failed verification")
     return digest

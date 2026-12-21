@@ -79,6 +79,8 @@ def _session_impl(ctx):
         "--policy",
         ctx.attrs.policy,
     )
+    if ctx.attrs.crate_casfs:
+        cmd.add("--crate-casfs", ctx.attrs.crate_casfs)
     if ctx.attrs.crate_tmpfs:
         cmd.add("--crate-tmpfs", ctx.attrs.crate_tmpfs)
     cmd.add(cmd_args(hidden = ctx.attrs.modules))
@@ -90,6 +92,7 @@ _session = rule(
     attrs = {
         "cache": attrs.string(),
         "crate_tmpfs": attrs.string(),
+        "crate_casfs": attrs.string(),
         "modules": attrs.list(attrs.source()),
         "plan": attrs.source(),
         "platform": attrs.string(),
@@ -106,6 +109,7 @@ def scorpio_rustc_session(name, plan, runner = "rustc_batch.py", modules = ["cra
         plan = plan,
         runner = runner,
         modules = modules,
+        crate_casfs = read_root_config("scorpio", "crate_casfs", ""),
         crate_tmpfs = read_root_config("scorpio", "crate_tmpfs", ""),
         policy = read_root_config("scorpio", "policy", "always"),
         cache = read_root_config("scorpio", "cache", ""),

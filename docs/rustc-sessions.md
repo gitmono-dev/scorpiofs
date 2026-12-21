@@ -202,6 +202,63 @@ Run the focused suite on Linux with a private tmpfs available.
 python3 -B -m unittest discover -s script -p test_crate_chunks.py -v
 ```
 
+## Native CASFS library generations (experimental Linux option)
+
+On a trusted, private CASFS mount, pass `--crate-casfs /path/to/live`
+together with `--crate-tmpfs /path/to/inbox` to `buck2_view.py` or
+`rustc_batch.py`. All readers of an action sharing a pool must use the
+same options, cache, platform pin and mount generation. The existing
+tmpfs is still required for the small-result mailbox. Disk checkpoints
+and action keys are unchanged. With neither option set, the disk path
+remains available. Never put either pool in a source or output tree.
+
+The deployment owns the mount and sets the backing cache on a bounded
+executable tmpfs, separate from the mailbox path. Use a fresh cache per
+trust domain. CASFS 0.1.23 inherits new inode ownership from its backing
+directory. Set its owner to the build user **before** mounting. A parent
+with mode 0700 must protect both the backing store and mount. Provide
+the build user with a mode 0700 subdirectory on the mount. Keep other
+users and untrusted clients away from the backing store. The switches
+neither grant privileges nor mount a filesystem. On ENOSPC publication
+can fall back to the existing ordinary slot. Other errors fail closed.
+
+The producer closes its temporary file and asks CASFS for the Git blob
+ID using `casfs.hash`. It derives the final file by assigning this
+identity to a fresh name and checks the entire private read mapping
+against the action SHA-256 before renaming the ready directory. Other
+readers also verify their mapping. The kernel object ID is never the
+sole authorization or content check. A detached write cannot change the
+backing bytes for another CASFS name. Keep the published names sealed.
+
+On a v2 restore, the client indexes at most the recent four manifests
+for the same family. It can use a still-live donor with a matching
+SHA-256 range and length. Linux sendfile transfers that range from
+CASFS into the private new file using the kernel splice path. A missing
+donor or unsupported operation before any transfer uses the regular
+verified compressed pack. An incomplete transfer, other I/O failure or
+final SHA-256 mismatch aborts publication. This optimization is specific
+to recovery. It does not alias pages between different ELF versions or
+change their cold storage representation. Direct ranges point to whole
+resident files and never depend on another mutable working tree.
+
+Use a quiescent generation barrier. Wait for all session processes,
+checkpoint publishers, readers, exports and mappings to finish. Verify
+durable receipts before unmounting the dedicated hot generation.
+Only dispose of an isolated scratch backing store after successful
+unmount. Never delete a live store, a source mount, a shared cache or a
+disk pack referenced by other versions. Start a fresh generation for
+the next set of sessions. The controller, not the filesystem, chooses
+when it is safe to rotate. An application unable to enforce that barrier
+must retain the mount. For this experiment the VM supervisor waits for
+all 16 sessions once every five edits. No live eviction or crash-safe
+lease service is implied.
+
+A focused test can run in a disposable guest with CASFS already mounted.
+
+```sh
+SCORPIO_TEST_CASFS=/private/casfs/live python3 -B -m unittest discover -s script -p test_crate_casfs.py -v
+```
+
 ## Reusing a CASFS directory projection
 
 Use an existing, private CASFS mount owned by the build user. The controller

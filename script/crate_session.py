@@ -8,6 +8,7 @@ import fcntl
 import gzip
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path
 import shutil
@@ -28,12 +29,12 @@ def stamp(path):
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
-def unpack(slot, name, dest, expected=None, *, group=None):
+def unpack(slot, name, dest, expected=None, *, group=None, live=None):
     """Read a retained library into a new, unpublished destination."""
     if os.path.lexists(slot / chunks.FORMAT):
         if group is None:
             raise ValueError("chunk restore requires a scoped library identity")
-        return chunks.restore(slot, group, name, dest, expected)
+        return chunks.restore(slot, group, name, dest, expected, live=live)
     obj = slot / "packed"
     token = stamp(obj)
     with gzip.open(obj, "rb") as stream:
@@ -180,19 +181,45 @@ def checkpoint(slot, path, sha, *, group=None):
         os.close(fd)
 
 
-def publish(slot, target, name, original, sha, *, group=None):
+def casfs_export(path, alias, sha):
+    """Take a native Git blob snapshot and open an independent CASFS name for it."""
+    oid = os.getxattr(path, "casfs.hash")
+    if len(oid) != 40 or any(c not in b"0123456789abcdef" for c in oid):
+        raise ValueError("invalid CASFS blob identity")
+    alias.touch(mode=0o600, exist_ok=False)
+    os.setxattr(alias, "casfs.hash", oid)
+    alias.chmod(0o400)
+    if (os.getxattr(alias, "casfs.hash") != oid or stamp(alias)[2] != path.stat().st_size
+            or mapped_sha(alias) != sha):
+        raise ValueError("CASFS snapshot digest mismatch")
+    return oid
+
+
+def mapped_sha(path):
+    """Hash the actual private read mapping without copying it through Python."""
+    with path.open("rb") as stream:
+        if not os.fstat(stream.fileno()).st_size:
+            return hashlib.sha256(b"").hexdigest()
+        with mmap.mmap(stream.fileno(), 0, flags=mmap.MAP_PRIVATE, prot=mmap.PROT_READ) as pages:
+            return hashlib.sha256(pages).hexdigest()
+
+
+def publish(slot, target, name, original, sha, *, group=None, live=None):
     """Publish either the producer output or a checked cold restore."""
     with tempfile.TemporaryDirectory(dir=target) as scratch:
         stage = Path(scratch) / "next"
         stage.mkdir(mode=0o700)
-        blob = stage / name
+        blob = Path(scratch) / 'source' if live else stage / name
         if original is None:
-            sha = unpack(slot, name, blob, group=group)
+            sha = unpack(slot, name, blob, group=group, live=live)
         else:
             shutil.copyfile(original, blob)
-            if action.digest(blob) != sha:
+            if not live and action.digest(blob) != sha:
                 raise ValueError("crate changed during publication")
-        blob.chmod(0o400)
+        if live:
+            casfs_export(blob, stage / name, sha)
+        else:
+            blob.chmod(0o400)
         (stage / "manifest").write_bytes(action.encode(action.record(slot.name, sha, 0o400)))
         stage.rename(target / "ready")
     return sha
@@ -201,7 +228,7 @@ def publish(slot, target, name, original, sha, *, group=None):
 class CrateStore:
     """Return a verified, read-only dependency path. Never lend it as an output."""
 
-    def __init__(self, cache, scope, platform, *, tmpfs=None):
+    def __init__(self, cache, scope, platform, *, tmpfs=None, casfs=None):
         if not scope or not platform or not cache.is_absolute():
             raise ValueError("expected a private cache, scope and platform")
         self.root = action.private(action.private(cache) / action.key(scope), True)
@@ -225,8 +252,21 @@ class CrateStore:
             pool = action.key(["hot-v1", str(cache), info.st_dev, info.st_ino, self.context])
             self.hot = action.private(tmpfs / pool, True)
 
+        self.live = self.hot
+        self.casfs = casfs
+        if casfs is not None:
+            if (not self.hot or not casfs.is_absolute() or casfs.resolve(strict=True) != casfs
+                    or any(casfs.is_relative_to(p) or p.is_relative_to(casfs) for p in (tmpfs, cache))):
+                raise ValueError("use a separate private CASFS mount with a crate tmpfs")
+            action.private(casfs)
+            kind = subprocess.check_output(
+                ["/usr/bin/findmnt", "-nro", "FSTYPE", "-T", casfs], text=True).strip()
+            if kind != "casfs":
+                raise ValueError("expected a trusted CASFS mount")
+            self.live = action.private(casfs / pool, True)
+
     def persist(self, path, dep):
-        if self.hot and path.is_relative_to(self.hot):
+        if self.live and path.is_relative_to(self.live):
             checkpoint(self.root / "crates" / dep["key"], path, dep["sha256"],
                        group=chunks.family(self.context, path.name))
 
@@ -243,7 +283,7 @@ class CrateStore:
         store = action.private(self.root / "crates", True)
         slot = action.private(store / key, True)
         try:
-            hot = action.private(self.hot / key, True) if self.hot else None
+            hot = action.private(self.live / key, True) if self.live else None
         except OSError as exc:
             if exc.errno != errno.ENOSPC:
                 raise
@@ -282,7 +322,8 @@ class CrateStore:
                     status = "executed"
                 target = hot or slot
                 try:
-                    sha = publish(slot, target, name, original, sha, group=group)
+                    sha = publish(slot, target, name, original, sha, group=group,
+                                  live=self.live if self.casfs and target == hot else None)
                 except OSError as exc:
                     if target == slot or exc.errno != errno.ENOSPC:
                         raise
@@ -300,7 +341,7 @@ class CrateStore:
             raise ValueError("oversized crate manifest")
         token = stamp(path)
         if status != "executed":
-            sha = action.digest(path)
+            sha = (mapped_sha(path) if self.casfs and target == hot else action.digest(path))
         if (json.loads(manifest.read_bytes()) != action.record(key, sha, 0o400)
                 or stamp(path) != token):
             raise ValueError("crate verification failed")
@@ -326,7 +367,7 @@ class RustcSession:
         self.store = store
         self.src, self.out = src.resolve(strict=True), out.resolve(strict=True)
         if any(root.is_relative_to(view) or view.is_relative_to(root)
-               for root in (store.root, store.hot) if root for view in (self.src, self.out)):
+               for root in (store.root, store.hot, store.live) if root for view in (self.src, self.out)):
             raise ValueError("keep shared storage outside the private view")
         self.library = existing(self.out, library)
         self.leaf = existing(self.src, leaf)
@@ -363,7 +404,8 @@ class RustcSession:
     def build(self, common, leaf, dest, *, on_dependency=None):
         if (common.keys() != self.common.keys() or os.path.lexists(dest)
                 or dest.resolve().is_relative_to(self.store.root)
-                or (self.store.hot and dest.resolve().is_relative_to(self.store.hot))):
+                or (self.store.hot and dest.resolve().is_relative_to(self.store.hot))
+                or (self.store.live and dest.resolve().is_relative_to(self.store.live))):
             raise ValueError("invalid source set or output destination")
         if self.pins != self.check_tools():
             raise ValueError("compiler or producer changed")
