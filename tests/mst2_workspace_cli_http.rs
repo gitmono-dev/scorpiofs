@@ -288,11 +288,12 @@ fn shipped_config_template_has_only_live_fields_and_validation_is_offline() {
     assert!(output.status.success(), "{output:?}");
     let input = std::fs::read_to_string(&path).unwrap();
     let table: toml::Table = toml::from_str(&input).unwrap();
-    assert_eq!(table.len(), 4);
+    assert_eq!(table.len(), 5);
     for key in [
         "store_path",
         "mst2_base_url",
         "mst2_auth_token",
+        "mst2_require_auth",
         "log_level",
     ] {
         assert!(table.contains_key(key));
