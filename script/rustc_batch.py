@@ -31,7 +31,7 @@ def run(plan, store, output, adaptive, before=None, after=None):
         scratch = stack.enter_context(tempfile.TemporaryDirectory(dir=output.parent))
         writer = stack.enter_context(ThreadPoolExecutor(1))
         if adaptive and store.hot:
-            session.small = stack.enter_context(SmallActions(store.root))
+            session.small = stack.enter_context(SmallActions(store.root, hot=store.hot))
         pending = {}
         def schedule(lib, dep):
             if store.hot and dep["key"] not in pending:

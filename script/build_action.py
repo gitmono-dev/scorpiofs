@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Local, opt-in single-flight for trusted, deterministic, single-output actions."""
 import argparse
+import errno
 import fcntl
 import hashlib
 import json
@@ -159,8 +160,10 @@ class SmallActions:
     """
     limit = 64 << 10
 
-    def __init__(self, root):
+    def __init__(self, root, *, hot=None):
         self.root = root
+        self.hot = hot
+        self.commit_rows = 0
         self.db = None
 
     def __enter__(self):
@@ -190,6 +193,10 @@ class SmallActions:
                 if db.execute("PRAGMA journal_mode=WAL").fetchone() != ("wal",):
                     raise ValueError("small action cache requires local WAL support")
                 db.execute("PRAGMA synchronous=NORMAL")
+                if self.hot is not None:
+                    # Delay automatic checkpoints during concurrent bursts.
+                    # The final close still checkpoints a quiescent session.
+                    db.execute("PRAGMA wal_autocheckpoint=4096")
                 db.execute("CREATE TABLE IF NOT EXISTS outputs ("
                            "id TEXT PRIMARY KEY, manifest BLOB NOT NULL, data BLOB NOT NULL"
                            ") WITHOUT ROWID")
@@ -226,10 +233,105 @@ class SmallActions:
             data = src.read(self.limit + 1)
         if len(data) > self.limit or hashlib.sha256(data).hexdigest() != sha:
             raise ValueError("output changed during packing")
-        with self.connect() as db:
-            db.execute("INSERT INTO outputs VALUES(?, ?, ?)",
-                       (action, encode(record(action, sha, mode)), data))
+        row = (action, encode(record(action, sha, mode)), data)
+        self.commit_rows = 0
+        if self.hot is not None:
+            try:
+                return self._group(row)
+            except OSError as exc:
+                if exc.errno != errno.ENOSPC:
+                    raise
+                # A full tmpfs must not prevent direct WAL publication.
+        self._commit([row])
         return True
+
+    def _commit(self, rows):
+        with self.connect() as db:
+            db.executemany("INSERT INTO outputs VALUES(?, ?, ?)", rows)
+        self.commit_rows = len(rows)
+
+    def _peer(self, path):
+        # Pending entries are visible only after the atomic rename. A crashed
+        # publisher drops its lock, so the next leader discards the orphan.
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return None
+        try:
+            st = os.fstat(fd)
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid()
+                    or st.st_nlink != 1 or st.st_size > self.limit + 1024):
+                return None
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raw, sep, data = os.pread(fd, st.st_size, 0).partition(b"\n")
+            else:
+                path.unlink(missing_ok=True)
+                return None
+        finally:
+            os.close(fd)
+        if not sep or len(data) > self.limit:
+            return None
+        ident = path.name[:64]
+        sha = hashlib.sha256(data).hexdigest()
+        if any(raw == encode(record(ident, sha, mode)) for mode in (0o644, 0o755)):
+            return ident, raw, data
+        return None
+
+    def _group(self, row):
+        # The caller still owns the per-action gate. A peer only publishes
+        # verified bytes, never its own output path or a writable inode.
+        if not re.fullmatch(r"[a-f0-9]{64}", row[0]):
+            raise ValueError("invalid small action id")
+        stat_root = self.root.stat()
+        identity = key(["small-wal-v1", str(self.root.resolve()), stat_root.st_dev, stat_root.st_ino])
+        queue = private(private(self.hot) / ("wal-" + identity), True)
+        lock = os.open(queue, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            with tempfile.NamedTemporaryFile(dir=queue, delete=False) as f:
+                pending = Path(f.name)
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX)
+                    f.write(row[1] + b"\n" + row[2])
+                    f.flush()
+                    ready = queue / (row[0] + "." + pending.name + ".ready")
+                    pending.rename(ready)
+                    pending = ready
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    db = self.connect()
+                    found = db.execute("SELECT manifest, data FROM outputs WHERE id=?",
+                                       (row[0],)).fetchone()
+                    if found is not None:
+                        if found != row[1:]:
+                            raise ValueError("conflicting grouped action")
+                        return True
+                    # Bound both the extra latency and the leader's payload.
+                    time.sleep(0.012)
+                    rows = [row]
+                    files = []
+                    for path in queue.glob("*.ready"):
+                        if path == pending or not re.fullmatch(r"[a-f0-9]{64}\.tmp\w+\.ready", path.name):
+                            continue
+                        peer = self._peer(path)
+                        # A previous leader can die after COMMIT but before
+                        # cleaning up. The publisher will check its own row.
+                        if peer and not db.execute("SELECT 1 FROM outputs WHERE id=?",
+                                                   (peer[0],)).fetchone():
+                            rows.append(peer)
+                            files.append(path)
+                            if len(rows) == 64:
+                                break
+                    self._commit(rows)
+                    # No acknowledgement is inferred from a missing file.
+                    # Each waiting owner verifies its exact committed row.
+                    for path in files:
+                        path.unlink(missing_ok=True)
+                    return True
+                finally:
+                    pending.unlink(missing_ok=True)
+        finally:
+            os.close(lock)
 
 
 def adaptive(root, action, family, dest, build, *, small=None):

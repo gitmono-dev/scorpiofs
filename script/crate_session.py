@@ -359,6 +359,8 @@ class RustcSession:
                 return result, *action.inspect_output(result)
 
             root = self.store.root
+            if self.small is not None:
+                self.small.commit_rows = 0
             if self.adaptive:
                 status, sha, wait = action.adaptive(root, key, self.plan, dest, compile_leaf,
                                                     small=self.small)
@@ -367,4 +369,5 @@ class RustcSession:
                 slot = action.private(action.private(root / "actions", True) / key, True)
                 status, sha, wait = action.acquire(slot, objects, dest, compile_leaf)
         return lib, dict(dependency=dict(info, name=lib.name, context=action.key(self.store.context)),
-                         leaf=dict(key=key, sha256=sha, status=status, wait_s=wait))
+                         leaf=dict(key=key, sha256=sha, status=status, wait_s=wait,
+                                   **({"commit_rows": self.small.commit_rows} if self.small else {})))

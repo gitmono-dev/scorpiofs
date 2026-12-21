@@ -218,3 +218,35 @@ mount lifetime bounds reuse, and pinning does not back up the object cache.
   partial chunk and the checksum before fsync. A failed checkpoint does
   not evict its source. The active-only benchmark can finish without any
   idle spills. Validate that path separately before attributing device I/O.
+
+### Grouping small Rust outputs across sessions
+
+A Rust session with adaptive admission and a crate tmpfs uses that private
+pool as a mailbox for small results. Its name binds the canonical cache
+root, device and inode inside the existing pool for this scope and platform.
+One writer briefly collects other ready results, then appends up to 64
+outputs and their receipts in one SQLite WAL transaction. Each transaction
+has a 12 ms collection window. This increases latency for isolated cold
+writes. Waiting for the publisher lock or for SQLite can take longer.
+The limit applies to a single transaction, not to the number of clients.
+
+The producer keeps both its action lock and an exclusive lock on its
+temporary file. It renames the file only after writing the whole proposal.
+The elected writer checks the key, size, mode, digest and manifest of
+each peer proposal before admitting it. An unlocked proposal is stale.
+Each follower checks its exact committed database row before reporting
+success. If a writer dies after commit, the next writer skips existing keys.
+A full tmpfs falls back to a direct transaction. A failed disk transaction
+cannot publish part of a group. Temporary staging files from a crash before
+rename may remain until the private tmpfs is released.
+
+The database format and NORMAL synchronization remain unchanged. Automatic
+WAL checkpointing is deferred to 4096 pages for these connections, with
+normal final close handling. This is a threshold, not a hard size limit.
+An unexpected power loss can still lose recent cache entries. Only use a
+trusted, local filesystem that supports SQLite WAL and POSIX locks.
+
+The optional leaf receipt field `commit_rows` counts rows committed by this
+writer. For admitted results, zero means another process committed the row.
+Hits and private outputs do not issue new transactions. Count nonzero
+receipts to measure publishing transactions, independently of block writes.
