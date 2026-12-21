@@ -123,6 +123,26 @@ class Checkpoints(Fixture):
             self.assertEqual(dst.read_bytes(), data)
             self.assertTrue(gzip.decompress(packed.read_bytes()).endswith(data))
 
+    def test_system_and_fallback_members_interoperate(self):
+        data = b"example\0payload" * 8800 + bytes(range(256)) * 17
+        with patch("ctypes.CDLL", side_effect=OSError("missing library")):
+            fallback = crates.member_encoder(1)
+        with patch("ctypes.CDLL", return_value=object()):
+            missing_symbol = crates.member_encoder(1)
+        encoded = crates.member_encoder(1)(data)
+        self.assertEqual(gzip.decompress(encoded + fallback(data) + missing_symbol(data)), data * 3)
+
+    def test_parallel_checkpoint_with_no_system_encoder(self):
+        slot = self.base / action.key("legacy")
+        slot.mkdir()
+        path = self.base / "libexample.so"
+        path.write_bytes(b"data" * (4 << 20))
+        path.chmod(0o400)
+        sha = action.digest(path)
+        with patch("ctypes.CDLL", side_effect=OSError("not installed")):
+            crates.checkpoint(slot, path, sha)
+        self.assertEqual(crates.unpack(slot, path.name, self.base / "restored", sha), sha)
+
     def test_small_writes_coalesce_and_charges_cover_tail(self):
         class Recording(io.BytesIO):
             def __init__(self):

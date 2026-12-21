@@ -201,7 +201,11 @@ mount lifetime bounds reuse, and pinning does not back up the object cache.
   ranges of libraries of at least 128 KiB. When trial compression saves
   less than about 5%, level 0 stores bytes in the existing gzip container.
   Compressible libraries use level 1. At 16 MiB and above two workers encode
-  ordered 2 MiB gzip members with at most three outstanding chunks. Existing
+  ordered 2 MiB gzip members with at most three outstanding chunks. When
+  the system provides libdeflate.so.0, those workers use its level 6 gzip
+  encoder. Otherwise they use Python gzip level 1. No installation is
+  required. Each worker owns its compressor and uses the encoder's bound
+  for its output size. Both implementations produce standard gzip. Existing
   readers still validate the full restored SHA-256. Sampling chooses an
   encoding and never determines identity.
 * In local Rust sessions using both `--action-policy adaptive` and

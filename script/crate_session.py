@@ -69,6 +69,47 @@ def compression_level(path, size):
     return 0 if encoded >= 4 * block * 0.95 else 1
 
 
+def member_encoder(level):
+    """Use the system gzip encoder when available, preserving v1 members."""
+    def standard(data):
+        return gzip.compress(data, level, mtime=0)
+
+    try:
+        import ctypes as c
+        lib = c.CDLL("libdeflate.so.0")
+        alloc = lib.libdeflate_alloc_compressor
+        bound = lib.libdeflate_gzip_compress_bound
+        compress = lib.libdeflate_gzip_compress
+        free = lib.libdeflate_free_compressor
+    except (ImportError, OSError, AttributeError):
+        return standard
+
+    alloc.argtypes, alloc.restype = [c.c_int], c.c_void_p
+    bound.argtypes, bound.restype = [c.c_void_p, c.c_size_t], c.c_size_t
+    compress.argtypes = [c.c_void_p, c.c_char_p, c.c_size_t, c.c_void_p, c.c_size_t]
+    compress.restype = c.c_size_t
+    free.argtypes, free.restype = [c.c_void_p], None
+
+    def encode(data):
+        # A libdeflate compressor must never be used concurrently.
+        codec = alloc(6)
+        if not codec:
+            return standard(data)
+        try:
+            capacity = bound(codec, len(data))
+            if not 0 < capacity <= len(data) * 2 + 8192:
+                return standard(data)
+            out = c.create_string_buffer(capacity)
+            length = compress(codec, data, len(data), out, capacity)
+            if not 0 < length <= capacity:
+                return standard(data)
+            return out[:length]
+        finally:
+            free(codec)
+
+    return encode
+
+
 def write_checkpoint(raw, path, header, level):
     h = hashlib.sha256()
     with path.open("rb") as src:
@@ -78,11 +119,12 @@ def write_checkpoint(raw, path, header, level):
             from concurrent.futures import ThreadPoolExecutor
 
             pending = []
+            encode = member_encoder(level)
             with ThreadPoolExecutor(2) as pool:
                 prefix = action.encode(header) + b"\n"
                 for buf in iter(lambda: src.read(2 << 20), b""):
                     h.update(buf)
-                    pending.append(pool.submit(gzip.compress, prefix + buf, level, mtime=0))
+                    pending.append(pool.submit(encode, prefix + buf))
                     prefix = b""
                     if len(pending) == 3:
                         raw.write(pending.pop(0).result())
