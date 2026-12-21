@@ -56,7 +56,7 @@ class BuckSession(unittest.TestCase):
             src.mkdir()
             (root / "results").mkdir(mode=0o700)
             (root / "cache").mkdir(mode=0o700)
-            for name in ("build_action.py", "crate_session.py", "scorpio_action.bzl", "rustc_batch.py"):
+            for name in ("build_action.py", "crate_session.py", "crate_chunks.py", "scorpio_action.bzl", "rustc_batch.py"):
                 shutil.copyfile(HERE / name, src / name)
             (src / ".buckconfig").write_text("[cells]\n  root = .\n")
             (src / ".buckroot").touch()

@@ -99,7 +99,7 @@ _session = rule(
     },
 )
 
-def scorpio_rustc_session(name, plan, runner = "rustc_batch.py", modules = ["crate_session.py", "build_action.py"]):
+def scorpio_rustc_session(name, plan, runner = "rustc_batch.py", modules = ["crate_session.py", "build_action.py", "crate_chunks.py"]):
     """One private, ordered edit series in a verified local build view."""
     _session(
         name = name,

@@ -18,6 +18,7 @@ import time
 import zlib
 
 import build_action as action
+import crate_chunks as chunks
 
 
 def stamp(path):
@@ -27,8 +28,12 @@ def stamp(path):
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
-def unpack(slot, name, dest, expected=None):
+def unpack(slot, name, dest, expected=None, *, group=None):
     """Read a retained library into a new, unpublished destination."""
+    if os.path.lexists(slot / chunks.FORMAT):
+        if group is None:
+            raise ValueError("chunk restore requires a scoped library identity")
+        return chunks.restore(slot, group, name, dest, expected)
     obj = slot / "packed"
     token = stamp(obj)
     with gzip.open(obj, "rb") as stream:
@@ -140,13 +145,18 @@ def write_checkpoint(raw, path, header, level):
     return h.hexdigest()
 
 
-def checkpoint(slot, path, sha):
+def checkpoint(slot, path, sha, *, group=None):
     """One publisher per key. Readers may use a verified hot file meanwhile."""
     fd = os.open(slot, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         packed = slot / "packed"
         token = stamp(path)
+        if group is not None and (os.path.lexists(slot / chunks.FORMAT) or
+                                  (token[2] >= chunks.MIN_FILE and not os.path.lexists(packed))):
+            level = compression_level(path, token[2])
+            encode = member_encoder(level) if level else lambda b: gzip.compress(b, 0, mtime=0)
+            return chunks.save(slot, group, path, sha, encode)
         header = [1, path.name, token[2], action.record(slot.name, sha, 0o400)]
         if os.path.lexists(packed):
             stamp(packed)
@@ -170,14 +180,14 @@ def checkpoint(slot, path, sha):
         os.close(fd)
 
 
-def publish(slot, target, name, original, sha):
+def publish(slot, target, name, original, sha, *, group=None):
     """Publish either the producer output or a checked cold restore."""
     with tempfile.TemporaryDirectory(dir=target) as scratch:
         stage = Path(scratch) / "next"
         stage.mkdir(mode=0o700)
         blob = stage / name
         if original is None:
-            sha = unpack(slot, name, blob)
+            sha = unpack(slot, name, blob, group=group)
         else:
             shutil.copyfile(original, blob)
             if action.digest(blob) != sha:
@@ -217,7 +227,8 @@ class CrateStore:
 
     def persist(self, path, dep):
         if self.hot and path.is_relative_to(self.hot):
-            checkpoint(self.root / "crates" / dep["key"], path, dep["sha256"])
+            checkpoint(self.root / "crates" / dep["key"], path, dep["sha256"],
+                       group=chunks.family(self.context, path.name))
 
     def require(self, recipe, name, produce):
         if Path(name).name != name or not name.endswith((".so", ".rlib", ".rmeta")):
@@ -261,7 +272,8 @@ class CrateStore:
                 target = location()
             wait = time.monotonic() - start
             if not target:
-                if os.path.lexists(slot / "packed"):
+                group = chunks.family(self.context, name)
+                if os.path.lexists(slot / "packed") or os.path.lexists(slot / chunks.FORMAT):
                     original = sha = None
                     status = "restored"
                 else:
@@ -270,13 +282,13 @@ class CrateStore:
                     status = "executed"
                 target = hot or slot
                 try:
-                    sha = publish(slot, target, name, original, sha)
+                    sha = publish(slot, target, name, original, sha, group=group)
                 except OSError as exc:
                     if target == slot or exc.errno != errno.ENOSPC:
                         raise
                     # The producer ran once. Reuse its output if tmpfs fills.
                     target = slot
-                    sha = publish(slot, slot, name, original, sha)
+                    sha = publish(slot, slot, name, original, sha, group=group)
         finally:
             os.close(fd)
         ready = target / "ready"

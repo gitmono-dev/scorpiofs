@@ -72,7 +72,7 @@ when submitting the action.
 
 ## Buck2 integration
 
-Place `scorpio_action.bzl`, `rustc_batch.py`, `crate_session.py` and
+Place `scorpio_action.bzl`, `rustc_batch.py`, `crate_session.py`, `crate_chunks.py` and
 `build_action.py` in the Buck package alongside the generated plan.
 
 ```python
@@ -160,6 +160,48 @@ receipt before publishing the private pair. Use the updated export tool
 for compressed entries. For local recovery keep the disk cache, session archive and receipts.
 The existing immutable runtime dependencies must still be available.
 
+## Sharing unchanged ranges across versions
+
+Large library checkpoints in the existing `--crate-tmpfs` path use
+`chunks-v2` starting at 32 MiB. Small files and existing v1 `packed`
+checkpoints keep their original representation. Disk-only publication
+(including the fallback when tmpfs is full) still retains the whole file.
+Neither the action identity nor the workspaces' private incremental
+directories change. The hot pool still has one complete library per key.
+
+The first version starts with 256 KiB blocks. The writer looks for
+32-byte prefixes of the preceding version's blocks within 32 KiB of their
+predicted positions. An insertion can move a later boundary without losing
+all subsequent matches. Prefixes are hints. Reuse requires the full
+SHA-256 and length of the uncompressed bytes in the same library family
+(scope, platform, OS identity, uid/gid and exact filename). Only the last
+four manifests are searched. An identical range may refer directly to a
+much older pack. Each member has a compressed checksum, and the loader
+checks the bounded decoded length, chunk digest and whole-file digest
+before publication.
+
+The action lock serializes publication for one key. Under that lock a
+family directory lock serializes choosing prior versions and adding a
+version. Different libraries can publish independently. New members are
+appended to a private pack, then the pack and manifest are fsynced and
+published together by directory rename. The recent list is replaced last.
+Losing that hint on a crash can reduce subsequent reuse. A damaged entry
+or missing pack can cause an error. Restore needs the selected manifest
+and the packs it references directly, without following a delta chain.
+
+Deploy `crate_chunks.py` together with the updated runner modules and
+export tool. Old readers cannot restore v2. A v1 checkpoint remains
+readable and is not repacked. Keep the entire authorized cache together.
+Deleting even an old action slot can break newer libraries. This format
+has no online reclamation. To discard a cache, stop clients and retire the
+entire cache after preserving required exports.
+
+Run the focused suite on Linux with a private tmpfs available.
+
+```sh
+python3 -B -m unittest discover -s script -p test_crate_chunks.py -v
+```
+
 ## Reusing a CASFS directory projection
 
 Use an existing, private CASFS mount owned by the build user. The controller
@@ -200,13 +242,14 @@ mount lifetime bounds reuse, and pinning does not back up the object cache.
 * With `--crate-tmpfs`, checkpoint writers sample four separated 32 KiB
   ranges of libraries of at least 128 KiB. When trial compression saves
   less than about 5%, level 0 stores bytes in the existing gzip container.
-  Compressible libraries use level 1. At 16 MiB and above two workers encode
-  ordered 2 MiB gzip members with at most three outstanding chunks. When
+  Compressible libraries use level 1. From 16 MiB to below 32 MiB two workers
+  encode 2 MiB gzip members. Larger new checkpoints use independent
+  members of up to 256 KiB. Both paths bound pending work to three chunks. When
   the system provides libdeflate.so.0, those workers use its level 6 gzip
   encoder. Otherwise they use Python gzip level 1. No installation is
   required. Each worker owns its compressor and uses the encoder's bound
-  for its output size. Both implementations produce standard gzip. Existing
-  readers still validate the full restored SHA-256. Sampling chooses an
+  for its output size. Both implementations produce standard gzip members.
+  The current reader validates the full restored SHA-256. Sampling chooses an
   encoding and never determines identity.
 * In local Rust sessions using both `--action-policy adaptive` and
   `--crate-tmpfs`, admitted leaf outputs up to 64 KiB and their receipts

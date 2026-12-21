@@ -15,6 +15,7 @@ if __name__ == "__main__" and sys.flags.isolated:
 
 import build_action as action
 from crate_session import CrateStore, stamp, unpack
+from crate_chunks import family
 
 
 def component(name):
@@ -63,7 +64,7 @@ def export(store, results, target, index, dest, name):
             if stamp(library) != token:
                 raise ValueError("library changed during export")
         else:
-            unpack(slot, libname, output, dep["sha256"])
+            unpack(slot, libname, output, dep["sha256"], group=family(store.context, libname))
             output.chmod(0o600)
         (stage / "receipt.json").write_text(json.dumps(row))
         stage.rename(dest)
