@@ -79,6 +79,145 @@ class ProducerTests(unittest.TestCase):
                            stderr=subprocess.DEVNULL):
             self.skipTest("requires user mount namespaces")
 
+    def test_incremental_credit_and_independent_cooldown(self):
+        from crate_state import _decide
+        base = (0, 2, 21, 500, 1)
+        fresh = (0, 2, 22, 200, 2)
+        tiny = (1, 2, 23, 8, 2)
+        after = {base: "old.o", fresh: "fresh.o", tiny: "tiny.bc"}
+        first, second = {}, {}
+        for gen in (1, 2, 3):
+            before = {base: "orig.o"} if gen == 1 else after
+            moved = list(before)
+            first, a = _decide(first, gen, 0, 10000, before, after, moved, 1)
+            second, b = _decide(second, gen, 1, 10000, before, after, moved, 1)
+            self.assertEqual(a["new_relinked_bytes"], 0 if gen == 1 else 200)
+            self.assertEqual(b["new_relinked_bytes"], 0 if gen == 1 else 8)
+        self.assertNotIn("wake", first)
+        self.assertEqual(second["wake"], 20)
+        for gen in range(4, 20):
+            second, report = _decide(second, gen, 1, 0, {}, {}, [], 1)
+            self.assertEqual(report, {"mode": "private", "probe_at": 20})
+        second, report = _decide(second, 20, 1, 100, {}, after, [], 1)
+        self.assertEqual(report["mode"], "seed")
+        second, report = _decide(second, 21, 1, 100, after, after, [tiny], 1)
+        self.assertEqual(report["misses"], 0)
+
+    def test_policy_isolation_and_validation(self):
+        session = self.session()
+        fixed = session.producer_state
+        auto = ProducerState(session, **self.plan, policy="adaptive")
+        strict = ProducerState(session, **self.plan, policy="adaptive", min_reuse_percent=9)
+        self.assertEqual(len({fixed.slot, auto.slot, strict.slot}), 3)
+        for bad in [-1, 101, True, 0.25, "4"]:
+            with self.assertRaises(ValueError):
+                ProducerState(session, **self.plan, min_reuse_percent=bad)
+        with self.assertRaises(ValueError):
+            ProducerState(session, **self.plan, policy="guess")
+
+    def test_only_profitable_crate_stays_mounted(self):
+        from unittest.mock import patch
+
+        sibling = "incremental/other-abc"
+        for view in (self.seed, self.out):
+            (view / sibling).mkdir()
+        setup = dict(self.plan, directories=[self.relative, sibling], policy="adaptive")
+        state = ProducerState(self.session(), **setup)
+
+        def compiler(cmd, **kwargs):
+            pos = cmd.index("scorpio-producer") + 1
+            count = int(cmd[pos])
+            bindings = {Path(cmd[pos + 2 + 2*i]): Path(cmd[pos + 1 + 2*i]) for i in range(count)}
+            self.assertEqual(self.out / sibling in bindings, gen <= 3 or gen == 20)
+            work = bindings[self.path]
+            if gen == 1:
+                (work / "new-1.o").write_bytes(b"c" * (128 << 10))
+            else:
+                (work / f"new-{gen-1}.o").rename(work / f"new-{gen}.o")
+            # Retained aliases must not count as new products just because
+            # iteration picked a different one of several hard-link names.
+            if gen == 1:
+                (work / "stable-a.bc").write_bytes(b"t" * 100)
+                (work / "stable-b.bc").hardlink_to(work / "stable-a.bc")
+
+        with patch("crate_state.subprocess.run", side_effect=compiler):
+            for gen in range(1, 21):
+                with state.run({"rev": gen}) as receipt:
+                    a = receipt["policy"][self.path.name]
+                    b = receipt["policy"]["other-abc"]
+                    self.assertEqual(a["new_relinked_bytes"], (128 << 10) if gen > 1 else 0)
+                    if gen > 3:
+                        self.assertEqual(b["mode"], "seed" if gen == 20 else "private")
+                        self.assertEqual(a["mode"], "reuse")
+        self.assertTrue((state.slot / "ready/0").is_dir())
+        self.assertTrue((state.slot / "ready/1").is_dir())
+
+    def test_private_growth_probes_both_and_reactivates_only_large_crate(self):
+        from unittest.mock import patch
+
+        other = "incremental/light-abc"
+        for folder in (self.seed, self.out):
+            (folder / other).mkdir()
+        s = self.session()
+        config = dict(self.plan, directories=[self.relative, other])
+        for bad in [0, -1, True, "5"]:
+            with self.assertRaises(ValueError):
+                ProducerState(s, **config, policy="adaptive", min_private_growth_mib=bad)
+        with self.assertRaises(ValueError):
+            ProducerState(s, **config, min_private_growth_mib=4)
+        state = ProducerState(s, **config, policy="adaptive", min_private_growth_mib=1)
+        self.assertNotEqual(state.slot, ProducerState(s, **config, policy="adaptive").slot)
+
+        def appear(cmd, **kwargs):
+            if gen == 4:
+                self.assertEqual(cmd, s.producer)
+                (self.path / "heavy.data").write_bytes(b"d" * (2 << 20))
+                light = self.out / other / "tiny.data"
+                light.write_bytes(b"d" * (600 << 10))
+                (light.parent / "alias").hardlink_to(light)
+            if 5 <= gen < 20:
+                self.assertIn(str(self.path), cmd)
+                self.assertNotIn(str(self.out / other), cmd)
+
+        with patch("crate_state.subprocess.run", side_effect=appear):
+            for gen in range(1, 23):
+                with state.run({"rev": gen}) as receipt:
+                    big = receipt["policy"][self.path.name]
+                    small = receipt["policy"]["light-abc"]
+                    if gen == 4:
+                        self.assertGreaterEqual(big["private_growth_bytes"], 1 << 20)
+                        self.assertLess(small["private_growth_bytes"], 1 << 20)
+                    if 5 <= gen <= 20:
+                        self.assertEqual(big["growth_through"], 20)
+                        self.assertEqual(big["mode"], "seed" if gen == 5 else "reuse")
+                    if gen == 22:
+                        self.assertIn("probe_at", big)
+
+    def test_private_fallback_reprobe_and_rollback(self):
+        self.namespaces()
+        s = self.session()
+        state = ProducerState(s, **self.plan, policy="adaptive", min_reuse_percent=100)
+        ready = state.slot / "ready"
+        for gen in range(1, 5):
+            with state.run({"rev": gen}) as receipt:
+                report = receipt["policy"][self.path.name]
+                self.assertEqual(report["mode"], ["seed", "reuse", "reuse", "private"][gen - 1])
+                self.assertEqual(receipt["warm"], gen in (2, 3))
+            self.assertEqual((ready / "0").is_dir(), gen < 3)
+        # Fast-forward through idle generations. The first probe must reseed.
+        path = ready / "manifest"
+        data = json.loads(path.read_bytes())
+        data["generation"] = data["history"][0]["wake"] - 1
+        path.write_text(json.dumps(data))
+        with self.assertRaisesRegex(RuntimeError, "validation"):
+            with state.run({"rev": 20}) as receipt:
+                self.assertEqual(receipt["policy"][self.path.name]["mode"], "seed")
+                raise RuntimeError("failed output validation")
+        self.assertFalse(ready.exists())
+        with state.run({"rev": 21}) as receipt:
+            self.assertEqual(receipt["generation"], 1)
+            self.assertFalse(receipt["warm"])
+
     def test_abrupt_writer_exit_cannot_promote_unverified_state(self):
         self.namespaces()
         state = self.session().producer_state

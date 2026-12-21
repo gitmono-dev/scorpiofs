@@ -228,6 +228,54 @@ history. Give the tmpfs enough space for the state and recent libraries.
 Library retention never evicts producer state. Downgrade by omitting the
 recipe field and the optional rule flag.
 
+### Adaptive handoff
+
+Use `"policy": "adaptive"` inside the same `producer_state` object to
+let individual crate directories return to the private output view. Omitting
+the policy preserves fixed handoff. Omitting the entire object still disables
+producer state. The action identity and the immutable seed do not change.
+
+The first public miss copies the declared seed. On later misses the policy
+examines the .o and .bc files linked into a new session path. It counts an
+object only once per crate and requires the same device, inode, length and
+mtime. A hard link already present in the seed earns no credit, since every
+worker can start from that seed. An exact action hit never runs this policy.
+The per-crate receipt records the observed bytes in `new_relinked_bytes`
+and logical state size in `state_bytes`, counting all paths for the latter.
+
+* The default `min_reuse_percent` is 1. The credited bytes must be positive
+  and reach this fraction of the logical state for the miss to qualify.
+  The threshold accepts integer percentages from 0 to 100.
+* A qualifying miss resets the loss streak. After two consecutive misses
+  below threshold the producer drops only that crate from its staging area.
+  The next 16 successful public misses use the ordinary private view for it.
+  When no crate qualifies, the controller also skips the nested bind mounts.
+* The next probe starts from the verified seed. Other qualifying crates can
+  stay hot throughout. A failed attempt cannot publish its decisions. After
+  an interruption the next writer can reseed. Changing the policy or threshold
+  selects a new state family. History beyond 8 MiB is discarded.
+* This policy measures additional linked work-product bytes. Query reuse,
+  avoided OverlayFS copy-up, link times and CPU savings cannot be inferred
+  from inode evidence. Use fixed handoff when reducing private disk growth
+  matters more than this metric. Benchmark the relevant workload before
+  adopting a policy.
+
+For a trade-off between retained disk space and memory, optionally set
+`"min_private_growth_mib": 16` alongside `"policy": "adaptive"`. The number
+is a positive integer in MiB. Omit it to use only linked-object evidence.
+With this option the first ordinary build after a loss streak measures
+allocated blocks in that crate's output directory before and after running
+the producer. Hard links within the directory count once. When the increase
+reaches the threshold, the next miss copies the seed and resumes handoff for
+16 public misses. Object evidence can keep the state after that period.
+This second signal measures net allocation visible in the view. It does not
+measure physical writes, or predict their latency. Repeated edits in one
+workspace can behave differently from rotating producers. The option has a
+separate compatibility family and never changes the exact action key.
+
+See the [stage1 comparison](plan/adaptive-crates.zh-CN.md) for the tested
+settings and the remaining limits.
+
 ## Reclaim idle tmpfs libraries between edits
 
 For a local pool whose participants use the lease-aware runner, add
