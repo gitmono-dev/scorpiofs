@@ -7,12 +7,6 @@
 //! validate the descriptor.  The descriptor also makes a replacement after
 //! open harmless: callers read and hash the object that they opened.
 
-use std::{
-    fs::File,
-    io,
-    path::{Path, PathBuf},
-};
-
 #[cfg(not(unix))]
 use std::fs::OpenOptions;
 #[cfg(unix)]
@@ -23,6 +17,11 @@ use std::{
         unix::ffi::OsStrExt,
     },
     path::Component,
+};
+use std::{
+    fs::File,
+    io,
+    path::{Path, PathBuf},
 };
 
 #[derive(Clone, Copy)]
