@@ -1,4 +1,5 @@
 """Opt-in local integration via real Buck2 and two overlapping Linux build views."""
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -15,10 +16,20 @@ TARGET = "root//:series"
 
 
 def execute(*cmd):
-    return subprocess.check_output(cmd, text=True, timeout=120).strip()
+    return subprocess.check_output(cmd, text=True, timeout=600 if stress() else 120).strip()
 
 
-def build(mode, root, compiler, buck):
+def stress():
+    return os.environ.get("SCORPIO_TEST_LEASE_STRESS") == "1"
+
+
+def revisions(hot):
+    if hot and stress():
+        return tuple(4 * (i // 5) + min(i % 5, 3) + 1 for i in range(20))
+    return (1, 1, 2)
+
+
+def build(mode, root, compiler, buck, hot):
     src = Path.cwd()
     out = Path(os.environ["CARGO_TARGET_DIR"])
     lib = out / "libdep.rlib"
@@ -31,31 +42,50 @@ def build(mode, root, compiler, buck):
     slot = os.environ["SCORPIO_VIEW_INDEX"]
     recipe = dict(src=str(src), out=str(out), library=lib.name, leaf="main.rs",
                   binary="private", producer=producer, common_files=["lib.rs"],
-                  argv=[compiler, "--crate-name", "private", "--edition=2021", "main.rs",
+                  argv=[compiler, "--crate-name", "private", "--edition=2021", "main.rs", "-Cstrip=symbols",
                         "--extern", f"dep={lib}", "--out-dir", str(out)],
                   env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}, leaf_env={})
     edits = []
-    for i, rev in enumerate((1, 1, 2)):
+    for i, rev in enumerate(revisions(hot)):
         tag = f"{slot}-{i}"
-        edits.append(dict(common={"lib.rs": f"pub fn value() -> i32 {{ {rev} }}"},
+        code = f"pub fn value() -> i32 {{ {rev} }}"
+        if hot and stress():
+            code += f"\npub static DATA: [u8; 1048576] = [{rev}; 1048576];"
+        edits.append(dict(common={"lib.rs": code},
                           leaf='fn main() { println!("{}-' + tag + '", dep::value()); }',
                           check=dict(args=[], stdout_prefix=f"{rev}-{tag}\n", stderr="")))
     Path("plan.json").write_text(json.dumps(dict(version=1, runtime_lib=str(out),
                                                  recipe=recipe, edits=edits)))
+    policy = ["--crate-tmpfs", hot, "--crate-hot-keep", "0"] if hot else []
     execute(sys.executable, "-B", HERE / "buck2_view.py", "--binary", buck, "--results", root / "results",
             "--action-cache", root / "cache", "--action-scope", "local", "--action-platform", "smoke",
-            "--action-policy", "adaptive", "--", "//:series")
+            "--action-policy", "adaptive", *policy, "--", "//:series")
 
 
 @unittest.skipUnless(os.environ.get("SCORPIO_TEST_BUCK2"), "set SCORPIO_TEST_BUCK2 to an absolute executable")
 class BuckSession(unittest.TestCase):
     def test_two_isolated_roots_three_edits_and_late_export(self):
+        self.exercise("")
+
+    @unittest.skipUnless(Path("/dev/shm").is_dir(), "requires Linux tmpfs")
+    def test_export_after_managed_hot_copies_retire(self):
+        with tempfile.TemporaryDirectory(dir="/dev/shm") as hot:
+            self.exercise(hot)
+            self.assertTrue(list(Path(hot).glob("*/leased-v1")))
+            self.assertFalse(list(Path(hot).glob("*/leased-v1/*/ready")))
+
+    def exercise(self, hot):
+        workers = 16 if hot and stress() else 2
+        edits = revisions(hot)
+        versions = len(set(edits))
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             src = root / "src"
             src.mkdir()
             (root / "results").mkdir(mode=0o700)
             (root / "cache").mkdir(mode=0o700)
+            if hot:
+                shutil.copyfile(HERE / "crate_hot.py", src / "crate_hot.py")
             for name in ("build_action.py", "crate_session.py", "crate_chunks.py", "scorpio_action.bzl", "rustc_batch.py"):
                 shutil.copyfile(HERE / name, src / name)
             (src / ".buckconfig").write_text("[cells]\n  root = .\n")
@@ -72,30 +102,39 @@ class BuckSession(unittest.TestCase):
             compiler = Path(execute("rustc", "--print", "sysroot")) / "bin/rustc"
             buck = os.environ["SCORPIO_TEST_BUCK2"]
             command = [sys.executable, "-B", str(Path(__file__).resolve())]
-            params = [tmp, str(compiler), buck]
+            params = [tmp, str(compiler), buck, hot]
             execute(sys.executable, "-B", HERE / "build_view.py", "--parent", root,
                     "--source", src, "--tree", tree, "--repo", src, "--paths", paths,
-                    "--tool", compiler, "--workspaces", "2", "--strategy", "shared",
+                    "--tool", compiler, "--workspaces", str(workers), "--strategy", "shared",
                     "--artifact", "libdep.rlib", "--after", shlex.join(command + ["consume", *params]),
                     "--", *command, "seed", *params)
+            if hot:
+                self.assertEqual(len(list((root / "cache").glob("*/crates/*/packed"))), versions)
+                self.assertFalse(list(Path(hot).glob("*/leased-v1/*/ready")))
             events = []
-            for slot in ("0", "1"):
+            for slot in map(str, range(workers)):
                 result = root / "results" / slot
                 with zipfile.ZipFile(result / "0") as z:
                     events.extend(json.loads(z.read("manifest.json")))
                 dest = root / ("deploy-" + slot)
                 execute(sys.executable, "-IB", HERE / "rustc_export.py",
                         "--cache", root / "cache", "--scope", "local", "--platform", "smoke",
-                        "--target", TARGET, "--results", result, "--index", "2", "--output", dest)
-                self.assertEqual(execute(dest / "bin/app"), f"2-{slot}-2")
-            self.assertEqual(len({r["leaf"]["sha256"] for r in events}), 6)
-            self.assertEqual(len({r["dependency"]["key"] for r in events}), 2)
-            self.assertEqual(sum(r["dependency"]["status"] == "executed" for r in events), 2)
+                        "--target", TARGET, "--results", result, "--index", str(len(edits) - 1), "--output", dest)
+                self.assertEqual(execute(dest / "bin/app"), f"{edits[-1]}-{slot}-{len(edits) - 1}")
+            self.assertEqual(len({r["leaf"]["sha256"] for r in events}), workers * len(edits))
+            self.assertEqual(len({r["dependency"]["key"] for r in events}), versions)
+            counts = Counter(r["dependency"]["status"] for r in events)
+            self.assertEqual(counts["executed"], versions)
+            self.assertEqual(len(events), workers * len(edits))
+            if hot and stress():
+                print(f"managed leases: views={workers}, edits={len(edits)}, "
+                      f"verified={len(events)}, exported={workers}, hot_after=0, "
+                      f"dependencies={dict(counts)}", file=sys.stderr)
             self.assertFalse(list(root.glob("scorpio-batch-*")))
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 5 and sys.argv[1] in ("consume", "seed"):
+    if len(sys.argv) == 6 and sys.argv[1] in ("consume", "seed"):
         build(sys.argv[1], Path(sys.argv[2]), *sys.argv[3:])
     else:
         unittest.main()

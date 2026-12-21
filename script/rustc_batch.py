@@ -19,6 +19,38 @@ from build_action import SmallActions
 from crate_session import CrateStore, RustcSession
 
 
+class Checkpoints:
+    """Keep the current library resident and pin queued writes until they drain."""
+
+    def __init__(self, store, worker):
+        self.store = store
+        self.worker = worker
+        self.pending = {}
+
+    def schedule(self, lib, dep):
+        key = dep["key"]
+        if self.store.hot and key not in self.pending:
+            self.pending[key] = self.worker.submit(self.store.persist, lib, dep)
+
+    def after_edit(self, current):
+        pool = self.store.pool
+        if pool is None:
+            return
+        # Only the main thread changes leases. Don't wait on a slow writer
+        # here or put checkpoint compression on the compiler's critical path.
+        finished = [key for key, job in self.pending.items()
+                    if key != current and job.done()]
+        for key in finished:
+            self.pending.pop(key).result()
+            pool.release(key)
+        if finished:
+            pool.trim()
+
+    def finish(self):
+        for job in self.pending.values():
+            job.result()
+
+
 def run(plan, store, output, adaptive, before=None, after=None):
     """Export each executable and its dependency receipt after a verified run."""
     if plan["version"] != 1 or not plan["edits"] or os.path.lexists(output):
@@ -27,15 +59,13 @@ def run(plan, store, output, adaptive, before=None, after=None):
     src = Path(recipe.pop("src"))
     out = Path(recipe.pop("out"))
     session = RustcSession(store, src, out, adaptive=adaptive, **recipe)
-    with ExitStack() as stack:
+    # The executor and mailbox must drain before releasing the read leases.
+    with store.batch(), ExitStack() as stack:
         scratch = stack.enter_context(tempfile.TemporaryDirectory(dir=output.parent))
         writer = stack.enter_context(ThreadPoolExecutor(1))
         if adaptive and store.hot:
             session.small = stack.enter_context(SmallActions(store.root, hot=store.hot))
-        pending = {}
-        def schedule(lib, dep):
-            if store.hot and dep["key"] not in pending:
-                pending[dep["key"]] = writer.submit(store.persist, lib, dep)
+        checkpoints = Checkpoints(store, writer)
 
         archive = Path(scratch) / "result.zip"
         manifest = []
@@ -46,12 +76,13 @@ def run(plan, store, output, adaptive, before=None, after=None):
                 exe = Path(scratch) / str(i)
                 inputs = {k: v.encode() for k, v in edit["common"].items()}
                 lib, receipt = session.build(inputs, edit["leaf"].encode(), exe,
-                                             on_dependency=schedule)
+                                             on_dependency=checkpoints.schedule)
                 check = edit["check"]
                 env = dict(session.env, **check.get("env", {}))
                 env["LD_LIBRARY_PATH"] = str(lib.parent) + ":" + plan["runtime_lib"]
                 result = subprocess.run([exe.resolve(), *check["args"]], cwd=src,
-                                        capture_output=True, env=env, check=True)
+                                        capture_output=True, env=env, check=True,
+                                        pass_fds=store.reader_fds(receipt["dependency"]["key"]))
                 if (not result.stdout.startswith(check["stdout_prefix"].encode())
                         or result.stderr != check["stderr"].encode()):
                     raise ValueError(f"incorrect executable for edit {i}")
@@ -62,10 +93,10 @@ def run(plan, store, output, adaptive, before=None, after=None):
                 manifest.append(receipt)
                 if after:
                     after(i, exe, lib, receipt, result)
+                checkpoints.after_edit(receipt["dependency"]["key"])
             z.writestr("manifest.json", json.dumps(manifest))
         # Only release a receipt after its dependency survives tmpfs teardown.
-        for job in pending.values():
-            job.result()
+        checkpoints.finish()
         archive.replace(output)
 
 
@@ -77,10 +108,11 @@ def main(before=None, after=None):
     p.add_argument("--platform", required=True)
     p.add_argument("--crate-tmpfs", type=Path)
     p.add_argument("--crate-casfs", type=Path)
+    p.add_argument("--crate-hot-keep", type=int, help="retain this many recent tmpfs library versions")
     p.add_argument("--policy", choices=("adaptive", "always"), default="always")
     args = p.parse_args()
     store = CrateStore(args.cache, args.scope, args.platform, tmpfs=args.crate_tmpfs,
-                       casfs=args.crate_casfs)
+                       casfs=args.crate_casfs, hot_keep=args.crate_hot_keep)
     run(json.loads(args.plan.read_bytes()), store, args.output,
         args.policy == "adaptive", before, after)
 

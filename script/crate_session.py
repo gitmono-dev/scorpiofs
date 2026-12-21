@@ -3,6 +3,7 @@
 Use inside an exclusive, already verified build_view. The caller owns the
 complete closure of immutable inputs and the explicit, fixed compiler plan.
 """
+from contextlib import contextmanager
 import errno
 import fcntl
 import gzip
@@ -228,7 +229,7 @@ def publish(slot, target, name, original, sha, *, group=None, live=None):
 class CrateStore:
     """Return a verified, read-only dependency path. Never lend it as an output."""
 
-    def __init__(self, cache, scope, platform, *, tmpfs=None, casfs=None):
+    def __init__(self, cache, scope, platform, *, tmpfs=None, casfs=None, hot_keep=None):
         if not scope or not platform or not cache.is_absolute():
             raise ValueError("expected a private cache, scope and platform")
         self.root = action.private(action.private(cache) / action.key(scope), True)
@@ -253,6 +254,13 @@ class CrateStore:
             self.hot = action.private(tmpfs / pool, True)
 
         self.live = self.hot
+        self.pool = None
+        if hot_keep is not None:
+            if self.hot is None or casfs is not None:
+                raise ValueError("hot retention requires a plain crate tmpfs")
+            from crate_hot import HotPool
+            self.pool = HotPool(self.root, self.hot, self.context, hot_keep)
+            self.live = self.pool.live
         self.casfs = casfs
         if casfs is not None:
             if (not self.hot or not casfs.is_absolute() or casfs.resolve(strict=True) != casfs
@@ -265,10 +273,28 @@ class CrateStore:
                 raise ValueError("expected a trusted CASFS mount")
             self.live = action.private(casfs / pool, True)
 
+    @contextmanager
+    def batch(self):
+        """Keep borrowed dependencies alive through verification and checkpointing."""
+        if self.pool is None:
+            yield
+            return
+        with self.pool.batch():
+            try:
+                yield
+            finally:
+                self.last = None
+
+    def reader_fds(self, key):
+        """Keep a synchronous child protected even if its parent is killed."""
+        return self.pool.reader_fds(key) if self.pool else ()
+
     def persist(self, path, dep):
         if self.live and path.is_relative_to(self.live):
             checkpoint(self.root / "crates" / dep["key"], path, dep["sha256"],
                        group=chunks.family(self.context, path.name))
+            if self.pool:
+                self.pool.persisted(path, dep)
 
     def _digest(self, path):
         if self.casfs and path.is_relative_to(self.live):
@@ -279,6 +305,9 @@ class CrateStore:
         if Path(name).name != name or not name.endswith((".so", ".rlib", ".rmeta")):
             raise ValueError("expected a single Rust library filename")
         key = action.key([self.context, recipe, name])
+        if self.pool:
+            # Pin before the first stat of a hot path, even on a cache hit.
+            self.pool.pin(key)
         if self.last and self.last[0] == key:
             _, path, token, sha = self.last
             # A same-size rewrite can complete within one filesystem timestamp tick.
@@ -351,6 +380,8 @@ class CrateStore:
         if (json.loads(manifest.read_bytes()) != action.record(key, sha, 0o400)
                 or stamp(path) != token):
             raise ValueError("crate verification failed")
+        if self.pool and target == hot:
+            os.utime(hot, None, follow_symlinks=False)
         self.last = key, path, token, sha
         return path, dict(key=key, sha256=sha, status=status, wait_s=wait)
 
@@ -450,7 +481,8 @@ class RustcSession:
                 args = self.argv.copy()
                 args[self.output_arg] = str(Path(temp).resolve())
                 args[self.extern_arg] = args[self.extern_arg].split("=", 1)[0] + "=" + str(lib)
-                subprocess.run(args, env=self.leaf_env, cwd=self.src, check=True)
+                subprocess.run(args, env=self.leaf_env, cwd=self.src, check=True,
+                               pass_fds=self.store.reader_fds(info["key"]))
                 result = Path(temp) / self.binary
                 if self.strip_debug:
                     action.inspect_output(result)

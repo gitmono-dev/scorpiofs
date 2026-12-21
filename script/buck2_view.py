@@ -18,6 +18,7 @@ def main():
     p.add_argument("--results", type=Path, required=True,
                    help="private, fresh invocation directory outside the source")
     p.add_argument("--action-cache", type=Path, help="private local cache for scorpio_action rules")
+    p.add_argument("--crate-hot-keep", type=int, help="retain this many recent tmpfs library versions")
     p.add_argument("--crate-casfs", type=Path, help="dedicated CASFS hot library directory")
     p.add_argument("--crate-tmpfs", type=Path, help="private bounded tmpfs for shared Rust crates")
     p.add_argument("--action-policy", choices=("always", "adaptive"), default="always")
@@ -25,6 +26,9 @@ def main():
     p.add_argument("--action-platform", help="pinned toolchain and external dependency identity")
     p.add_argument("targets", nargs="+")
     args = p.parse_args()
+    if args.crate_hot_keep is not None and (
+            args.crate_hot_keep < 0 or not args.crate_tmpfs or args.crate_casfs):
+        p.error("--crate-hot-keep requires a nonnegative count and a plain --crate-tmpfs")
     idx = os.environ["SCORPIO_VIEW_INDEX"]
     if (not re.fullmatch("[0-9]{1,2}", idx) or not args.binary.is_absolute()
             or not all(re.fullmatch(r"//[A-Za-z0-9_./-]*:[A-Za-z0-9_.+-]+", t)
@@ -50,6 +54,8 @@ def main():
                      ("platform", args.action_platform)):
             options += ["-c", f"scorpio.{k}={v}"]
         options += ["-c", f"scorpio.policy={args.action_policy}"]
+        if args.crate_hot_keep is not None:
+            options += ["-c", f"scorpio.crate_hot_keep={args.crate_hot_keep}"]
         if args.crate_casfs and not args.crate_tmpfs:
             p.error("CASFS requires --crate-tmpfs for the session mailbox")
         for setting, hot in (("crate_tmpfs", args.crate_tmpfs), ("crate_casfs", args.crate_casfs)):

@@ -79,6 +79,8 @@ def _session_impl(ctx):
         "--policy",
         ctx.attrs.policy,
     )
+    if ctx.attrs.crate_hot_keep:
+        cmd.add("--crate-hot-keep", ctx.attrs.crate_hot_keep)
     if ctx.attrs.crate_casfs:
         cmd.add("--crate-casfs", ctx.attrs.crate_casfs)
     if ctx.attrs.crate_tmpfs:
@@ -91,6 +93,7 @@ _session = rule(
     impl = _session_impl,
     attrs = {
         "cache": attrs.string(),
+        "crate_hot_keep": attrs.string(),
         "crate_tmpfs": attrs.string(),
         "crate_casfs": attrs.string(),
         "modules": attrs.list(attrs.source()),
@@ -104,12 +107,16 @@ _session = rule(
 
 def scorpio_rustc_session(name, plan, runner = "rustc_batch.py", modules = ["crate_session.py", "build_action.py", "crate_chunks.py"]):
     """One private, ordered edit series in a verified local build view."""
+    keep = read_root_config("scorpio", "crate_hot_keep", "")
+    if keep and "crate_hot.py" not in modules:
+        modules = modules + ["crate_hot.py"]
     _session(
         name = name,
         plan = plan,
         runner = runner,
         modules = modules,
         crate_casfs = read_root_config("scorpio", "crate_casfs", ""),
+        crate_hot_keep = keep,
         crate_tmpfs = read_root_config("scorpio", "crate_tmpfs", ""),
         policy = read_root_config("scorpio", "policy", "always"),
         cache = read_root_config("scorpio", "cache", ""),

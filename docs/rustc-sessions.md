@@ -66,7 +66,7 @@ when submitting the action.
   to the absolute strip executable. The archive contains built code. Use
   only trusted plans, runners, caches, receipts and executables.
 * These are local locks and verified file copies. Cache entries can survive
-  a failed batch. There is no automatic eviction. Keep libraries until the
+  a failed batch. Disk retention is manual. Keep checkpoints until the
   last dependent archive has been exported. Quiesce clients before cleaning
   up. The protocol does not depend on REAPI or a shared writable buck-out.
 
@@ -149,7 +149,7 @@ per-key disk lock. A successful session waits for all of its checkpoints
 before publishing its archive. On a full tmpfs during publication, it
 can publish on disk using the same producer output. Existing raw entries
 continue to work without migration. The pool is bounded by the mount,
-with no automatic deletion of live libraries. Size it for the libraries
+with idle retention enabled only by request. Size it for the libraries
 needed concurrently. Quiesce the clients before unmounting or reclaiming it.
 
 With an empty pool, the first reader checks the compressed record and
@@ -159,6 +159,69 @@ hot pool. It verifies the scope and exact library digest from the selected
 receipt before publishing the private pair. Use the updated export tool
 for compressed entries. For local recovery keep the disk cache, session archive and receipts.
 The existing immutable runtime dependencies must still be available.
+
+## Reclaim idle tmpfs libraries between edits
+
+For a local pool whose participants use the lease-aware runner, add
+`--crate-hot-keep N` alongside `--crate-tmpfs DIR` to `buck2_view.py` or
+`rustc_batch.py`. Include `crate_hot.py` next to the other runner modules.
+Omitting the option preserves existing paths and retention. Enabling it
+uses a separate `leased-v1` subdirectory inside the scoped hot pool.
+Legacy readers can continue using their copies safely. Disk action keys,
+receipts, checkpoint formats and private incremental directories stay
+unchanged. The optional CASFS backend still requires its own mount
+lifecycle. Combining it with this option is rejected.
+
+For example, a session can keep the two most recently used library
+versions after its readers finish.
+
+```sh
+python3 -IB /path/to/script/rustc_batch.py \
+  --cache "$CACHE" --scope "$SCOPE" --platform "$PLATFORM" \
+  --crate-tmpfs "$HOT" --crate-hot-keep 2 \
+  --plan plan.json --output results.zip
+```
+
+Use the same policy for all participants. The count applies to the
+whole pool, across all library names. Zero retires every eligible idle
+copy. Active readers, pending writes and missing checkpoint evidence
+can keep additional copies alive. Keep the tmpfs size limit in place.
+There is no background timer or hard byte quota.
+
+Each batch pins a key with a shared Linux flock before the first lookup.
+The lock directory lives in the durable slot, separate from the publisher
+lock and the removable tmpfs files. The compiler and program under test
+inherit just their dependency's read lease. The runner holds the current
+key across adjacent edits. It drops older leases after the last use and a
+successful asynchronous checkpoint, then checks for idle copies. It joins
+the remaining writers before releasing the final leases. Python callers
+using this option must wrap borrowed paths in `with store.batch():` and
+finish all readers and writes before leaving that block.
+
+The trimmer skips busy keys with a nonblocking exclusive lock, rechecks
+recency and the checkpoint marker, and moves only an eligible ready
+directory aside atomically. The marker identifies checkpoint file metadata,
+including referenced v2 packs. This check assumes immutable local storage.
+Restore still verifies data against the recorded digests. Failed writes
+and abandoned staging directories can require offline cleanup. A later
+successful batch retries eligible idle entries. There is no disk garbage
+collection, and no part of the private build output is trimmed.
+
+To exercise the lifecycle and late export, run the following in a Linux
+development guest with unprivileged build views enabled.
+
+```sh
+python3 -B -m unittest discover -s script -p test_crate_leases.py -v
+SCORPIO_TEST_BUCK2=/absolute/path/to/buck2 SCORPIO_TEST_LEASE_STRESS=1 \
+  python3 -B -m unittest discover -s script -p test_buck2_session.py -v
+```
+
+The optional stress case builds a small Rust project across 16 concurrent
+views, 20 private edits per view and 16 versions of a common library.
+It runs and checks all 320 executables, checks one producer per version,
+verifies that the managed pool is empty, then exports and runs the last
+pair in every view from disk. This is a correctness test. It does not
+measure a compiler bootstrap.
 
 ## Sharing unchanged ranges across versions
 

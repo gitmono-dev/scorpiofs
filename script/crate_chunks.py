@@ -94,6 +94,27 @@ def _manifest(slot, group, name, expected=None):
     return digest, size, rows
 
 
+def checkpoint_stamps(slot, group, name, sha):
+    """Detect changed or absent backing files before retiring a sealed hot copy.
+
+    This is a retention guard only. Restore still verifies every chunk and
+    the resulting library digest. A v2 index may depend on older packs.
+    """
+    if not os.path.lexists(slot / FORMAT):
+        return _seal(slot / "packed")
+    index = action.private(slot / FORMAT) / "index"
+    token = _seal(index)
+    _, _, rows = _manifest(slot, group, name, sha)
+    owners = sorted({row[2] for row in rows})
+    packs = []
+    for key in owners:
+        folder = action.private(action.private(slot.parent / key) / FORMAT)
+        packs.append((key, _seal(folder / "data")))
+    if token != _seal(index):
+        raise ValueError("checkpoint changed during inspection")
+    return token, packs
+
+
 class Packs:
     """A row points directly at bytes. No earlier manifest is needed to restore."""
     def __init__(self, crates, group):
