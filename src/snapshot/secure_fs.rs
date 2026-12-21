@@ -166,7 +166,7 @@ fn open_anchored(path: &Path, flags: libc::c_int) -> io::Result<File> {
             parent.as_raw_fd(),
             name.as_ptr(),
             flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o666 as libc::mode_t,
+            0o666 as libc::c_uint,
         )
     };
     if fd < 0 {
