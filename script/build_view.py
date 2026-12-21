@@ -303,12 +303,18 @@ def batch(args, root, stack):
             projection = Path(stack.enter_context(tempfile.TemporaryDirectory(
                 prefix="scorpio-inputs-", dir=parent)))
 
+    if args.tmpfs_inputs:
+        # The disk parent must stay on the base-cache device. Keep the
+        # isolated projection alive until all producer/consumer mounts exit.
+        projection = Path(stack.enter_context(tempfile.TemporaryDirectory(
+            prefix="scorpio-inputs-", dir=args.tmpfs_inputs)))
+
     stage_start = time.monotonic()
     hot = stage(args.source, args.repo, args.tree, names, projection,
                 forks=int(choice == "shared-casfs"), budget=args.max_bytes, jobs=args.read_jobs)
     inputs = Path(hot["views"][0])
-    if choice == "shared-casfs":
-        # Keep the verified fork on its own filesystem. Each namespace
+    if projection != root:
+        # Keep the verified tree on its own filesystem. Each namespace
         # binds the same immutable input before installing private uppers.
         (root / "inputs").mkdir()
     else:
@@ -424,6 +430,8 @@ def batch(args, root, stack):
                             verify_s=done - finished, private_bytes=size - base_bytes,
                             output_bytes=size, sample_cleanup_s=time.monotonic() - done))
     return dict(tree=args.tree, files=hot["files"], workspaces=args.workspaces,
+                input_storage=("tmpfs" if args.tmpfs_inputs else
+                               "casfs" if choice == "shared-casfs" else "parent"),
                 metacopy=metacopy, batches=args.batches, batch_results=samples,
                 verify_jobs=args.verify_jobs,
                 cache_status=cache.status if cache else "disabled",
@@ -469,7 +477,10 @@ def main():
     p.add_argument("--base-cache", type=Path, help="existing private persistent base directory")
     p.add_argument("--cache-scope", help="trusted project and external dependency identity")
     p.add_argument("--history-dir", type=Path, help="existing private directory for timings")
-    p.add_argument("--casfs-parent", type=Path, help="existing private CASFS staging directory")
+    inputs = p.add_mutually_exclusive_group()
+    inputs.add_argument("--tmpfs-inputs", type=Path,
+                        help="stage the verified input tree in an existing private tmpfs directory")
+    inputs.add_argument("--casfs-parent", type=Path, help="existing private CASFS staging directory")
     p.add_argument("command", nargs=argparse.REMAINDER)
     args = p.parse_args()
     if args.command[:1] == ["--"]:
@@ -495,6 +506,10 @@ def main():
                 or args.base_cache.stat().st_dev != parent.stat().st_dev):
             p.error("base cache must be outside source on the same filesystem as --parent")
     validate(args, parent, args.base_cache)
+    if args.tmpfs_inputs:
+        import upper_storage
+
+        args.tmpfs_inputs = upper_storage.input_dir(args)
     if args.private_layers and args.strategy != "shared":
         p.error("private layers require explicit shared output mode")
     if args.history_dir is not None:

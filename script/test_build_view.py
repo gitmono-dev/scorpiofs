@@ -313,6 +313,94 @@ else:
             self.assertEqual((self.root / str(i)).read_text(), str(os.getuid()))
         self.assertFalse(list(self.root.glob("scorpio-batch-*")))
 
+    @unittest.skipUnless(Path("/dev/shm").is_dir(), "requires tmpfs")
+    def test_tmpfs_inputs_keep_disk_base_and_read_only_lower(self):
+        (self.root / "cache").mkdir(mode=0o700)
+        (self.root / "driver.py").write_text(RECIPE + """
+lower = root / "inputs"
+if (log / "expect-ram").exists():
+    assert lower.stat().st_dev == Path("/dev/shm").stat().st_dev
+    assert os.statvfs(lower).f_flag & os.ST_RDONLY
+""")
+        with tempfile.TemporaryDirectory(dir="/dev/shm") as d:
+            tmp = Path(d)
+            flags = ("--tmpfs-inputs", tmp)
+            (self.root / "expect-ram").touch()
+            cold = self.cached(*flags)
+            self.assertEqual(cold["input_storage"], "tmpfs")
+            self.assertEqual(cold["cache_status"], "published")
+            self.assertFalse(list(tmp.iterdir()))
+            (self.root / "expect-ram").unlink()
+            disk = self.cached()
+            self.assertEqual(disk["input_storage"], "parent")
+            self.assertEqual(disk["cache_status"], "hit")
+            (self.root / "expect-ram").touch()
+            hot = self.cached(*flags, "--batches", "2")
+            self.assertEqual(hot["cache_key"], disk["cache_key"])
+            self.assertEqual(hot["cache_status"], "hit")
+            self.assertEqual((self.root / "cold").read_text().count("built"), 1)
+            self.assertFalse(list(tmp.iterdir()))
+            (self.src / "input").write_bytes(b"drift")
+            failed = self.cache_run(*flags)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("source differs from Git", failed.stderr)
+            self.assertFalse(list(tmp.iterdir()))
+
+    @unittest.skipUnless(Path("/dev/shm").is_dir(), "requires tmpfs")
+    def test_tmpfs_inputs_reject_invalid_or_conflicting_locations(self):
+        (self.root / "cache").mkdir(mode=0o700)
+        bad = self.root / "bad"
+        bad.mkdir(mode=0o700)
+        self.assertIn("expected tmpfs", self.cache_run("--tmpfs-inputs", bad).stderr)
+        with tempfile.TemporaryDirectory(dir="/dev/shm") as d:
+            tmp = Path(d)
+            args = ("--tmpfs-inputs", tmp)
+            self.assertNotEqual(self.cache_run(*args, "--casfs-parent", tmp).returncode, 0)
+            self.assertIn("separate", self.cache_run(*args, src=tmp).stderr)
+            tmp.chmod(0o755)
+            self.assertIn("private directory", self.cache_run(*args).stderr)
+            self.assertFalse(list(tmp.iterdir()))
+        self.assertFalse((self.root / "cold").exists())
+
+    @unittest.skipUnless(os.environ.get("SCORPIO_TEST_TINY_TMPFS") == "1",
+                         "requires private tmpfs mounts")
+    def test_tmpfs_input_enospc_leaves_disk_generation_untouched(self):
+        (self.root / "cache").mkdir(mode=0o700)
+        self.cached()
+        folder = self.root / "tiny-src"
+        folder.mkdir(mode=0o700)
+        (self.src / "larger").write_bytes(b"x" * (2 << 20))
+        self.git("add", "larger")
+        larger = self.git("write-tree").strip()
+        paths = self.root / "more"
+        paths.write_text("input\nlarger\n")
+        runner = r"""
+set -eu
+/usr/bin/mount -in -t tmpfs -o size=1M,mode=0700,nosuid,nodev tmpfs "$1"
+pool=$1
+shift
+trap '/usr/bin/umount -in "$pool"' EXIT
+status=0
+"$@" || status=$?
+[ -z "$(/usr/bin/ls -A "$pool")" ] || exit 91
+exit "$status"
+"""
+        result = subprocess.run([
+            "/usr/bin/unshare", "--map-current-user", "--mount", "--keep-caps",
+            "--propagation", "private", "/bin/sh", "-c", runner, "tmpfs-test", folder,
+            sys.executable, "-B", Path(__file__).with_name("build_view.py"),
+            "--repo", self.src, "--tree", larger, "--source", self.src, "--paths", paths,
+            "--parent", self.root, "--tmpfs-inputs", folder, "--artifact", "bin",
+            "--workspaces", "1", "--tool", self.root / "tool", "--base-cache", self.root / "cache",
+            "--cache-scope", "test-v1", "--", "/bin/false",
+        ], capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Errno 28", result.stderr)
+        self.assertFalse(list(self.root.glob("scorpio-batch-*")))
+        self.assertEqual(len(list((self.root / "cache").iterdir())), 1)
+        self.assertEqual(self.cached()["cache_status"], "hit")
+        self.assertFalse(os.path.ismount(folder))
+
     def run_tmpfs(self, extra, store=None):
         pool = tempfile.TemporaryDirectory(dir="/dev/shm")
         self.addCleanup(pool.cleanup)

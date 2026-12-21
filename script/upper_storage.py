@@ -24,6 +24,24 @@ def mount_id(folder):
     return int(identity)
 
 
+def input_dir(args):
+    """An explicit, bounded scratch location for the verified source lower."""
+    private_dir(args.tmpfs_inputs)
+    folder = args.tmpfs_inputs.resolve(strict=True)
+    if any(c in str(folder) for c in ",:\\\n"):
+        raise ValueError("invalid tmpfs input path")
+    for path in (args.source, args.base_cache, args.private_layers, args.layer_store):
+        if path is not None:
+            other = path.resolve(strict=True)
+            if folder.is_relative_to(other) or other.is_relative_to(folder):
+                raise ValueError("keep tmpfs inputs separate from source, base and private layers")
+    mount_id(folder)
+    st = os.statvfs(folder)
+    if not st.f_blocks or not st.f_bavail or (st.f_files and not st.f_favail):
+        raise ValueError("tmpfs inputs require bounded storage with free space and inodes")
+    return folder
+
+
 def validate(args, work, base_cache):
     parent = args.tmpfs_upper
     if args.tmpfs_min_free < 0 or (args.tmpfs_min_free and parent is None):

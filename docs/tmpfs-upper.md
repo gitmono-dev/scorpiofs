@@ -11,7 +11,7 @@ controller uses its original storage.
 |---|---|
 | Consumer source and output Upper, their OverlayFS workdirs and private Cargo home | Per-view directories on the specified tmpfs |
 | Independent consumer outputs without an output lower | Same tmpfs |
-| Producer, checked input projection, immutable build base, rolling copy and update generation records | Original scratch, base and state filesystems |
+| Producer, checked input projection (unless using `--tmpfs-inputs`), immutable build base, rolling copy and update generation records | Original scratch, base and state filesystems |
 | Scoped crate/action cache, exported binaries and logs | Existing caller-selected directories |
 | Optional rustc private incremental deltas | Same tmpfs mount as the Upper |
 
@@ -20,6 +20,40 @@ this setting. Keep the real source and state on persistent storage.
 `update_worktrees.py` still captures its supported source changes and
 publishes a generation after success. A failed or interrupted build can
 lose private work. Never keep the sole copy of a valuable edit in tmpfs.
+
+## Staging read-only source inputs
+
+Add `--tmpfs-inputs DIR` to `build_view.py` to stage the temporary verified
+source tree once per invocation on a bounded tmpfs. The default staging
+directory stays under `--parent`. A hit in `--base-cache` skips production
+of the build base, but each invocation still checks and materializes the
+authorized inputs. With many short invocations these temporary files can
+reach disk before cleanup. This option keeps that traffic off the parent
+device. It does not skip Git checks or cache source content across calls.
+
+Use an existing private directory (mode 0700, owned by the build user)
+outside the source, base cache, layer store and private incremental layers.
+For example, add these arguments to an existing shared build invocation:
+
+```sh
+--tmpfs-inputs "$inputs" --tmpfs-upper "$uppers" --tmpfs-min-free 536870912
+```
+
+The two options work independently. Separate bounded mounts keep source
+staging out of the upper pool's eviction watermarks. Both count towards
+host and cgroup memory use. On a shared mount, the combined allocations
+affect both free space and the idle monitor. The minimum-free check is for
+consumer uppers and does not reserve input space. Allow for page rounding
+of each file and enough inodes in addition to the logical `--max-bytes`
+budget. A tmpfs may use swap unless the host provides a noswap mount.
+
+The controller binds the verified tree read-only for the build, restores
+input timestamps on a base hit and removes the temporary tree on exit.
+An unavailable or full input mount fails the build without silently
+falling back to disk. Omit the option to return to the original behavior.
+The JSON field `input_storage` is `parent`, `tmpfs` or `casfs`. The option
+is mutually exclusive with `--casfs-parent`. Persistent update generations
+in `update_worktrees.py` keep their existing storage and reuse semantics.
 
 ## Provision a pool
 

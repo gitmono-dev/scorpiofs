@@ -241,7 +241,10 @@ build_views "$tmp/second" 1 auto
 Pass `--tmpfs-upper DIR` to `build_view.py` or `update_worktrees.py` to
 place consumer source and output uppers, workdirs and Cargo homes in a
 private directory on tmpfs. The producer and verified base stay on their
-original filesystem. See [pool setup and limits](../docs/tmpfs-upper.md).
+original filesystem. For repeated calls to `build_view.py`, the separate
+`--tmpfs-inputs DIR` option stages the shared read-only source on a bounded
+tmpfs. It preserves Git verification and the base key. See
+[pool setup and limits](../docs/tmpfs-upper.md).
 
 ### Private rustc incremental layers
 
