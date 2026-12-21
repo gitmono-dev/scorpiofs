@@ -213,7 +213,7 @@ class ProducerState:
                     for i in active:
                         cmd.extend([str(roots[i]), str(_directory(self.target[i]))])
                 session = self.session
-                subprocess.run(cmd + session.producer, env=session.env, cwd=session.src,
+                subprocess.run(cmd + session.producer, env=session.producer_env, cwd=session.src,
                                pass_fds=(fd,), check=True)
                 if probes:
                     current = _inventory(targets, allocated=True)[2]

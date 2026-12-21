@@ -205,6 +205,30 @@ def mapped_sha(path):
             return hashlib.sha256(pages).hexdigest()
 
 
+class StrippedLibrary:
+    """Render into the unpublished slot. Cargo may have hard-linked its own outputs."""
+
+    def __init__(self, path, tool, env):
+        self.path, self.tool, self.env = path, tool, env
+        self.before = action.regular(path)
+        self.pin = action.digest(Path(tool).resolve(strict=True))
+
+    def write(self, dest):
+        space = os.statvfs(dest.parent)
+        if space.f_bavail * space.f_frsize < self.before.st_size:
+            raise OSError(errno.ENOSPC, "insufficient staging space")
+        subprocess.run([self.tool, "--strip-debug", "-o", dest, self.path],
+                       env=self.env, check=True)
+        after = action.regular(self.path)
+        if (not os.path.samestat(after, self.before)
+                or after.st_ctime_ns != self.before.st_ctime_ns
+                or action.digest(Path(self.tool).resolve(strict=True)) != self.pin):
+            raise ValueError("library or strip tool changed during publication")
+        if action.regular(dest).st_size == 0:
+            raise ValueError("empty stripped library")
+        return action.digest(dest)
+
+
 def publish(slot, target, name, original, sha, *, group=None, live=None):
     """Publish either the producer output or a checked cold restore."""
     with tempfile.TemporaryDirectory(dir=target) as scratch:
@@ -213,6 +237,8 @@ def publish(slot, target, name, original, sha, *, group=None, live=None):
         blob = Path(scratch) / 'source' if live else stage / name
         if original is None:
             sha = unpack(slot, name, blob, group=group, live=live)
+        elif isinstance(original, StrippedLibrary):
+            sha = original.write(blob)
         else:
             shutil.copyfile(original, blob)
             if not live and action.digest(blob) != sha:
@@ -353,7 +379,7 @@ class CrateStore:
                     status = "restored"
                 else:
                     original = produce()
-                    sha = action.digest(original)
+                    sha = None if isinstance(original, StrippedLibrary) else action.digest(original)
                     status = "executed"
                 target = hot or slot
                 try:
@@ -400,7 +426,8 @@ class RustcSession:
     """One shared library and one private executable with a stable crate graph."""
 
     def __init__(self, store, src, out, producer, library, leaf, argv, binary, env,
-                 leaf_env, common_files, adaptive=True, strip_debug=None, producer_state=None):
+                 leaf_env, common_files, adaptive=True, strip_debug=None, producer_state=None,
+                 stage1_driver=None):
         self.store = store
         self.src, self.out = src.resolve(strict=True), out.resolve(strict=True)
         if any(root.is_relative_to(view) or view.is_relative_to(root)
@@ -435,6 +462,15 @@ class RustcSession:
                        hashlib.sha256(self.clean).hexdigest(), str(self.src), str(self.out)]
         self.plan = action.key([self.argv, self.leaf_env, self.pins, self.binary, self.strip_debug])
 
+        self.producer_env = self.env
+        self.driver = None
+        if stage1_driver is not None:
+            from stage1_driver import DriverBuild
+            self.driver = DriverBuild(self, **stage1_driver)
+            self.producer = self.driver.argv
+            self.producer_env = self.driver.env
+            self.shared.append(self.driver.identity)
+
         self.producer_state = None
         if producer_state is not None:
             from crate_state import ProducerState
@@ -466,11 +502,15 @@ class RustcSession:
             # Never expose a fork's private main to a shared producer.
             if self.leaf.read_bytes() != self.clean:
                 self.leaf.write_bytes(self.clean)
+            if self.driver:
+                self.driver.verify()
             previous = action.regular(self.library)
             if self.producer_state is None:
-                subprocess.run(self.producer, env=self.env, cwd=self.src, check=True)
+                subprocess.run(self.producer, env=self.producer_env, cwd=self.src, check=True)
             else:
                 incremental = lease.enter_context(self.producer_state.run(inputs))
+            if self.driver:
+                self.driver.verify()
             if (self.pins != self.check_tools() or self.leaf.read_bytes() != self.clean
                     or any(action.digest(p) != inputs[k] for k, p in self.common.items())):
                 raise ValueError("producer inputs changed")
@@ -478,6 +518,8 @@ class RustcSession:
             if ((current.st_dev, current.st_ino, current.st_mtime_ns, current.st_ctime_ns)
                     == (previous.st_dev, previous.st_ino, previous.st_mtime_ns, previous.st_ctime_ns)):
                 raise ValueError("producer left the old library untouched")
+            if self.driver and self.driver.strip_debug:
+                return StrippedLibrary(self.library, self.strip_debug, self.env)
             return self.library
 
         # The action lock elects a producer first. Only an actual miss may

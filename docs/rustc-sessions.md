@@ -276,6 +276,73 @@ separate compatibility family and never changes the exact action key.
 See the [stage1 comparison](plan/adaptive-crates.zh-CN.md) for the tested
 settings and the remaining limits.
 
+### Reuse a prepared bootstrap plan for the stage1 driver
+
+The optional Linux producer builds just the shared `rustc_driver` in a
+trusted, prepared stage1 view. Leave `recipe.stage1_driver` absent for
+normal `x.py` builds. Keep the original `recipe.producer`, `argv`,
+`library`, source inputs and per-leaf environment. In the Buck2 package,
+include `stage1_driver.py` from this revision next to `crate_session.py`:
+
+```python
+scorpio_rustc_session(
+    name = "edits",
+    plan = "edits.json",
+    producer_state = True,
+    stage1_driver = True,
+)
+```
+
+Construct the optional JSON field in the trusted seed builder. When
+preparing a matching clean seed with `x.py build --stage 1 ... compiler/rustc`,
+record its final successful **compiler** Cargo command, with the complete
+environment of that invocation, from a dedicated offline build with a
+minimal environment and no credentials. Do not use a login shell environment
+or a general diagnostic trace as a build plan. Keep the plan private.
+Use the same absolute source and output paths inside each mount namespace.
+For example, given the recorded arguments, environment and view seal:
+
+```python
+recipe["stage1_driver"] = {
+    "argv": compiler_cargo_argv,
+    "env": compiler_cargo_env,
+    "profile": verified_seed["seal"],
+    "strip_debug": True,  # Match the prepared bootstrap policy.
+}
+```
+
+This requires a native host/target pair, a locked release build, the
+bootstrap wrapper and stage0 compiler from the view, and a prepared
+`stage1-rustc` directory. Select the final Cargo build of
+`compiler/rustc/Cargo.toml`, including its features and encoded flags.
+Do not add package or target selectors to the captured invocation. The
+session adds `-p rustc-main -p rustc_driver --lib`. Main participates in
+feature resolution. Cargo builds the driver and its build dependencies.
+This avoids building an unused executable, assembling a second compiler
+distribution and refreshing the sysroot for each public action. The leaf
+still uses its own compiler invocation, environment, output and verification.
+
+The coordinator must validate the seed, toolchain, sysroot, bootstrap inputs,
+Cargo configuration and all undeclared dependencies as immutable before
+opening each session. The profile is a trusted seal supplied by the caller.
+The session additionally binds the command, producer environment, wrapper,
+Cargo, compiler manifests, lock and bootstrap config to the public recipe.
+On a miss it rechecks the pinned files before and after the command, before
+publication. A stale library or mismatched plan fails the action. Recreate
+the session without this option when the plan is incompatible. Recapture
+it after any bootstrap, manifest, toolchain, feature or layout change.
+
+Use this only for edits whose complete effects are represented by the
+declared public inputs and the private leaf. Changes to the private binary's
+build script outputs, generated inputs, rustflags or link configuration
+that require a new leaf command require a new plan. This path does not
+produce a fresh installable sysroot. On x86_64 GNU/Linux, if bootstrap strips
+the driver, configure the existing absolute recipe.strip_debug tool path and
+set the nested boolean above. The strip tool writes directly to an unpublished
+file. It never rewrites a Cargo hard link. Set the boolean to false for a seed
+that retains driver debug information. The local tests and stage1 comparison
+are documented in [the experiment report](plan/stage1-driver.zh-CN.md).
+
 ## Reclaim idle tmpfs libraries between edits
 
 For a local pool whose participants use the lease-aware runner, add
