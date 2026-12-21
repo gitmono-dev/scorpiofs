@@ -34,9 +34,14 @@ def build(mode, root, compiler, buck, hot):
     out = Path(os.environ["CARGO_TARGET_DIR"])
     lib = out / "libdep.rlib"
     producer = [compiler, "--crate-type=rlib", "--crate-name", "dep", "lib.rs", "--out-dir", str(out)]
+    seed = root / "seed"
+    if hot:
+        producer += ["-C", "incremental=" + str(out / "incremental")]
     if mode == "seed":
         if not lib.exists():
             execute(*producer)
+            if hot:
+                shutil.copytree(out, seed)
         return
 
     slot = os.environ["SCORPIO_VIEW_INDEX"]
@@ -45,6 +50,10 @@ def build(mode, root, compiler, buck, hot):
                   argv=[compiler, "--crate-name", "private", "--edition=2021", "main.rs", "-Cstrip=symbols",
                         "--extern", f"dep={lib}", "--out-dir", str(out)],
                   env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}, leaf_env={})
+    if hot:
+        public, = (seed / "incremental").glob("dep-*")
+        recipe["producer_state"] = dict(seed=str(seed), profile="test-linux",
+                                        directories=[str(public.relative_to(seed))])
     edits = []
     for i, rev in enumerate(revisions(hot)):
         tag = f"{slot}-{i}"
@@ -85,13 +94,15 @@ class BuckSession(unittest.TestCase):
             (root / "results").mkdir(mode=0o700)
             (root / "cache").mkdir(mode=0o700)
             if hot:
-                shutil.copyfile(HERE / "crate_hot.py", src / "crate_hot.py")
+                for name in ("crate_hot.py", "crate_state.py"):
+                    shutil.copyfile(HERE / name, src / name)
             for name in ("build_action.py", "crate_session.py", "crate_chunks.py", "scorpio_action.bzl", "rustc_batch.py"):
                 shutil.copyfile(HERE / name, src / name)
             (src / ".buckconfig").write_text("[cells]\n  root = .\n")
             (src / ".buckroot").touch()
             (src / "BUCK").write_text('load("//:scorpio_action.bzl","scorpio_rustc_session")\n'
-                                     'scorpio_rustc_session(name="series", plan="plan.json")\n')
+                                     'scorpio_rustc_session(name="series", plan="plan.json", '
+                                     f'producer_state={bool(hot)})\n')
             (src / "main.rs").write_text("fn main() {}")
             (src / "lib.rs").write_text("pub fn value() -> i32 { 0 }")
             paths = root / "paths"
@@ -126,6 +137,14 @@ class BuckSession(unittest.TestCase):
             counts = Counter(r["dependency"]["status"] for r in events)
             self.assertEqual(counts["executed"], versions)
             self.assertEqual(len(events), workers * len(edits))
+            if hot:
+                states = [r["dependency"]["incremental"] for r in events
+                          if r["dependency"]["status"] == "executed"]
+                states.sort(key=lambda d: d["generation"])
+                self.assertEqual([s["generation"] for s in states], list(range(1, versions+1)))
+                self.assertEqual([s["previous"] for s in states],
+                                 [None] + [s["input"] for s in states[:-1]])
+                self.assertEqual(sum(s["warm"] for s in states), versions - 1)
             if hot and stress():
                 print(f"managed leases: views={workers}, edits={len(edits)}, "
                       f"verified={len(events)}, exported={workers}, hot_after=0, "

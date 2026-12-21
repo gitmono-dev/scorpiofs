@@ -105,8 +105,10 @@ _session = rule(
     },
 )
 
-def scorpio_rustc_session(name, plan, runner = "rustc_batch.py", modules = ["crate_session.py", "build_action.py", "crate_chunks.py"]):
+def scorpio_rustc_session(name, plan, runner = "rustc_batch.py", modules = ["crate_session.py", "build_action.py", "crate_chunks.py"], producer_state = False):
     """One private, ordered edit series in a verified local build view."""
+    if producer_state and "crate_state.py" not in modules:
+        modules = modules + ["crate_state.py"]
     keep = read_root_config("scorpio", "crate_hot_keep", "")
     if keep and "crate_hot.py" not in modules:
         modules = modules + ["crate_hot.py"]

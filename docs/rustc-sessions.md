@@ -16,7 +16,7 @@ when submitting the action.
 2. The other views wait on the same key, verify a complete immutable library
    and pass it to rustc with an explicit `--extern`. Subsequent edits in one
    session check the last verified inode, timestamps, mode, size and link
-   count without rereading the whole library. A dependency edit invalidates
+   count and verify the library SHA-256. A dependency edit invalidates
    the key. A failing producer cannot install partial data. A waiter can
    become the next producer.
 3. Each workspace writes its own entry source, invokes the fixed leaf
@@ -159,6 +159,74 @@ hot pool. It verifies the scope and exact library digest from the selected
 receipt before publishing the private pair. Use the updated export tool
 for compressed entries. For local recovery keep the disk cache, session archive and receipts.
 The existing immutable runtime dependencies must still be available.
+
+## Carry a public crate across producer changes
+
+An exact hit already shares a finished library. When the public input changes,
+the optional producer state keeps rustc's queries and work products across
+distinct actions and workers on a single Linux host. Use the existing
+`--crate-tmpfs` option. Place `crate_state.py` next to the runner and add
+`producer_state = True` to the `scorpio_rustc_session` rule to declare the
+additional module. Put the following field inside the plan's `recipe`.
+
+```json
+{
+  "producer_state": {
+    "seed": "/srv/verified/seed-123/base",
+    "profile": "seed-123-linux-toolchain-flags-features-v1",
+    "directories": ["release/incremental/example_shared-abc123"]
+  }
+}
+```
+
+Select the actual crate directories in the verified seed. The matching
+directories in the output view must exist at the same relative paths.
+The caller pins the seed, toolchain, flags, features, generated files,
+target and all external inputs through the existing platform and profile.
+Rotate the profile when compatibility changes. Only public dependencies
+of a trusted clean producer belong here. No path may contain symlinks.
+Keep the leaf crate, Cargo fingerprints, generated executables and private
+state outside these directories.
+
+A profile selects compatible **incremental state only**. It never changes
+the exact action key. For every switch that can affect output, rotate the
+existing action platform or other exact input pin as well. A verified seed
+must be immutable for the lifetime of those pins. No selection is automatic.
+See the [refactoring goals and measurements](plan/scorpiofs-refactor.zh-CN.md).
+
+* The existing dependency key includes the exact declared source hashes.
+  On a hit no producer state is opened. Changing a public input selects
+  a new action, even when the same incremental state is eligible.
+* A separate compatibility key binds the scope, host, producer, pinned
+  tools, clean entry, layout, public file names, seed and profile. The
+  stable directory resides in `producer-v1` in the scoped crate tmpfs.
+  All consumers use the same apparent paths inside their private views.
+* After winning the action lock the producer takes an exclusive family
+  lock. Only its child mount namespace sees the selected directories
+  replaced with the writable copy. The mount helper drops capabilities
+  before running the original argv. The leaf sees its original output
+  view. The kernel must allow nested user and mount namespaces.
+* The first writer copies the selected directories from the immutable seed.
+  A subsequent writer moves the last published state to staging under
+  the lock. It checks a local metadata fingerprint before reuse. The
+  trusted writer must be synchronous and must never leave background jobs.
+  A successful producer and a verified library allow an atomic rename
+  back to `ready`. An aborted update costs the warm state. The next writer
+  can reseed. A hard kill can leave an unreachable staging directory.
+  Clean it only after quiescing the pool. There is no durable state
+  guarantee across tmpfs loss.
+* The producer receipt records its family, generation, previous and current
+  input identities and objects retaining the same device, inode, size and
+  mtime under a different session path. Unchanged files staying at the same
+  path are excluded from the relink count. This is evidence of reused work
+  products, not an estimate of query hit rate. The count is cumulative
+  across generations.
+
+Run `python3 -B -m unittest discover -s script -p test_crate_state.py -v`.
+The managed Buck2 test above also checks continuity of the generation
+history. Give the tmpfs enough space for the state and recent libraries.
+Library retention never evicts producer state. Downgrade by omitting the
+recipe field and the optional rule flag.
 
 ## Reclaim idle tmpfs libraries between edits
 

@@ -3,7 +3,7 @@
 Use inside an exclusive, already verified build_view. The caller owns the
 complete closure of immutable inputs and the explicit, fixed compiler plan.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import errno
 import fcntl
 import gzip
@@ -400,7 +400,7 @@ class RustcSession:
     """One shared library and one private executable with a stable crate graph."""
 
     def __init__(self, store, src, out, producer, library, leaf, argv, binary, env,
-                 leaf_env, common_files, adaptive=True, strip_debug=None):
+                 leaf_env, common_files, adaptive=True, strip_debug=None, producer_state=None):
         self.store = store
         self.src, self.out = src.resolve(strict=True), out.resolve(strict=True)
         if any(root.is_relative_to(view) or view.is_relative_to(root)
@@ -435,6 +435,11 @@ class RustcSession:
                        hashlib.sha256(self.clean).hexdigest(), str(self.src), str(self.out)]
         self.plan = action.key([self.argv, self.leaf_env, self.pins, self.binary, self.strip_debug])
 
+        self.producer_state = None
+        if producer_state is not None:
+            from crate_state import ProducerState
+            self.producer_state = ProducerState(self, **producer_state)
+
     def check_tools(self):
         return [action.digest(p.resolve(strict=True)) for p in self.tools]
 
@@ -454,12 +459,18 @@ class RustcSession:
         if any(p.read_bytes() != common[k] for k, p in self.common.items()):
             raise ValueError("shared input changed")
 
+        incremental = None
+
         def produce():
+            nonlocal incremental
             # Never expose a fork's private main to a shared producer.
             if self.leaf.read_bytes() != self.clean:
                 self.leaf.write_bytes(self.clean)
             previous = action.regular(self.library)
-            subprocess.run(self.producer, env=self.env, cwd=self.src, check=True)
+            if self.producer_state is None:
+                subprocess.run(self.producer, env=self.env, cwd=self.src, check=True)
+            else:
+                incremental = lease.enter_context(self.producer_state.run(inputs))
             if (self.pins != self.check_tools() or self.leaf.read_bytes() != self.clean
                     or any(action.digest(p) != inputs[k] for k, p in self.common.items())):
                 raise ValueError("producer inputs changed")
@@ -469,7 +480,12 @@ class RustcSession:
                 raise ValueError("producer left the old library untouched")
             return self.library
 
-        lib, info = self.store.require([self.shared, inputs], self.library.name, produce)
+        # The action lock elects a producer first. Only an actual miss may
+        # mutate the compatible family. Commit after the library is verified.
+        with ExitStack() as lease:
+            lib, info = self.store.require([self.shared, inputs], self.library.name, produce)
+        if incremental is not None:
+            info["incremental"] = incremental
         if on_dependency:
             on_dependency(lib, info)
         self.leaf.write_bytes(leaf)
