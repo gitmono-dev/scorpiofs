@@ -97,7 +97,10 @@ pub async fn mount_filesystem_with_writeback_cache<
     // not advertise READDIRPLUS, and same-user Finder/Terminal access does not
     // need allow_other.
     #[cfg(target_os = "linux")]
-    mount_options.allow_other(true).force_readdir_plus(true);
+    mount_options
+        .allow_other(true)
+        .force_readdir_plus(true)
+        .custom_options("nodev,nosuid");
     if enable_writeback_cache {
         apply_writeback_mount_options(&mut mount_options);
     }

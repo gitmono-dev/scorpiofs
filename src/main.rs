@@ -13,7 +13,7 @@ struct Cli {
     config_path: String,
 
     /// HTTP bind address for the v3 workspace daemon.
-    #[arg(long, default_value = "0.0.0.0:2725", global = true)]
+    #[arg(long, default_value = "127.0.0.1:2725", global = true)]
     http_addr: SocketAddr,
 
     /// Log filter directive (e.g. "info", "scorpio=debug"). Overrides
@@ -206,6 +206,13 @@ async fn main() {
         std::process::exit(code);
     }
 
+    if !cli.http_addr.ip().is_loopback() {
+        tracing::warn!(
+            http_addr = %cli.http_addr,
+            "workspace HTTP control plane is bound to a non-loopback address without authentication"
+        );
+    }
+
     let code = match cli.command {
         Commands::Serve {
             workspace_read_profile,
@@ -234,6 +241,13 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_http_addr_is_loopback() {
+        let parsed = Cli::try_parse_from(["scorpio", "serve"]).unwrap();
+        assert_eq!(parsed.http_addr, "127.0.0.1:2725".parse().unwrap());
+        assert!(parsed.http_addr.ip().is_loopback());
+    }
 
     #[test]
     fn read_profiling_requires_its_explicit_serve_flag_and_no_observation_file() {

@@ -427,9 +427,11 @@ impl Mst2Client {
         mut receipt: Option<&mut super::ResolveTraceReceipt>,
     ) -> Result<reqwest::Response, SnapshotError> {
         // Spec 04 §1: identity travels in headers — bearer credential plus
-        // the resolved lease — never in the URL.
+        // the resolved lease — never in the URL. Never expose either one over
+        // a non-loopback cleartext transport.
         let builder = {
             let (token, lease) = self.credentials();
+            validate_credential_transport(&self.base, token.is_some() || lease.is_some())?;
             let mut b = builder;
             if let Some(t) = token {
                 b = b.header(reqwest::header::AUTHORIZATION, format!("Bearer {t}"));
@@ -827,6 +829,36 @@ impl Mst2Client {
             ));
         }
         Ok(bytes)
+    }
+}
+
+fn validate_credential_transport(
+    base_url: &str,
+    has_credentials: bool,
+) -> Result<(), SnapshotError> {
+    if !has_credentials {
+        return Ok(());
+    }
+    let allowed = url::Url::parse(base_url).ok().is_some_and(|url| {
+        url.host().is_some()
+            && match url.scheme() {
+                "https" => true,
+                "http" => match url.host() {
+                    Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+                    Some(url::Host::Ipv4(address)) => address.is_loopback(),
+                    Some(url::Host::Ipv6(address)) => address.is_loopback(),
+                    None => false,
+                },
+                _ => false,
+            }
+    });
+    if allowed {
+        Ok(())
+    } else {
+        Err(SnapshotError::new(
+            SnapshotErrorCode::InvalidRequest,
+            "snapshot bearer tokens and leases require an https:// base URL or a loopback http:// base URL (localhost, 127.0.0.1, or [::1])",
+        ))
     }
 }
 
@@ -1500,6 +1532,47 @@ mod tests {
             ),
         );
         headers
+    }
+
+    #[test]
+    fn credential_transport_allows_https_and_loopback_http_only() {
+        for base in [
+            "https://example.com",
+            "http://localhost:2725",
+            "http://127.0.0.1:2725",
+            "http://[::1]:2725",
+        ] {
+            validate_credential_transport(base, true)
+                .unwrap_or_else(|error| panic!("{base} should be allowed: {error}"));
+        }
+        validate_credential_transport("http://example.com", false).unwrap();
+
+        for base in [
+            "http://example.com",
+            "http://192.0.2.1:2725",
+            "ftp://127.0.0.1:2725",
+            "not a URL",
+        ] {
+            let error = validate_credential_transport(base, true).unwrap_err();
+            assert_eq!(error.code, SnapshotErrorCode::InvalidRequest, "{base}");
+            assert!(error.message.contains("https://"), "{base}");
+            assert!(error.message.contains("loopback"), "{base}");
+        }
+    }
+
+    #[tokio::test]
+    async fn token_and_lease_reject_non_loopback_http_before_transport() {
+        let token_client =
+            Mst2Client::with_token("http://example.com", Some("test-token".to_string()));
+        let lease_client = Mst2Client::new("http://example.com");
+        lease_client.bind_lease("test-lease");
+
+        for client in [token_client, lease_client] {
+            let request = client.http.get(format!("{}/probe", client.base()));
+            let error = client.send_retrying(request).await.unwrap_err();
+            assert_eq!(error.code, SnapshotErrorCode::InvalidRequest);
+            assert!(error.message.contains("loopback"));
+        }
     }
 
     #[test]
