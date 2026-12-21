@@ -1,27 +1,53 @@
 //! Workspace full hydration uses fixed, bounded OBJECT and streaming lanes.
 
+use std::{
+    sync::{Arc, Mutex as StdMutex},
+    time::Instant,
+};
+
 use crate::snapshot::{
     durable::{tag_hydration_error, HydrationSubstage},
     stage::{trace_async, trace_blocking, trace_sync},
-    DurableStore, HydrateReport, IncrementalSync, ScopeCache, SnapshotError, SnapshotErrorCode,
-    SnapshotReader,
+    CompletionKind, DurableStore, HydrateReport, IncrementalSync, PhaseTimings, ScopeCache,
+    SnapshotError, SnapshotErrorCode, SnapshotReader,
 };
 
+fn elapsed_ms(started_at: Instant) -> u64 {
+    started_at.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
+fn mark_verify_failed(timings: &StdMutex<PhaseTimings>) {
+    timings.lock().unwrap().mark_verify_failed();
+}
+
+#[cfg(test)]
 pub(crate) async fn hydrate_workspace(
     store: &DurableStore,
     reader: &SnapshotReader,
+) -> Result<HydrateReport, SnapshotError> {
+    let timings = Arc::new(StdMutex::new(PhaseTimings::new()));
+    hydrate_workspace_with_timings(store, reader, Instant::now(), timings).await
+}
+
+pub(crate) async fn hydrate_workspace_with_timings(
+    store: &DurableStore,
+    reader: &SnapshotReader,
+    started_at: Instant,
+    timings: Arc<StdMutex<PhaseTimings>>,
 ) -> Result<HydrateReport, SnapshotError> {
     trace_sync("hydrate_bind", || store.bind_reader(reader))?;
     // The owned store has already checked the scope, authorization domain and
     // fixed SID. Reuse lives beside its shared CAS, never in another owner's
     // private metadata directory or a caller-selected unbound cache.
     if store.workspace_binding()?.is_none() {
+        mark_verify_failed(&timings);
         return Err(SnapshotError::new(
             SnapshotErrorCode::InvalidRequest,
             "workspace hydration requires an owned store",
         ));
     }
     let scope = store.content_dir().parent().ok_or_else(|| {
+        mark_verify_failed(&timings);
         SnapshotError::new(SnapshotErrorCode::Internal, "workspace CAS has no scope")
     })?;
     reader.authorized_context().bind_scope_cache(scope)?;
@@ -29,7 +55,14 @@ pub(crate) async fn hydrate_workspace(
     let mut sync = IncrementalSync::new(reader, &cache);
     let closure = trace_async("hydrate_metadata_closure", sync.sync_snapshot())
         .await
-        .map_err(|error| tag_hydration_error(error, HydrationSubstage::MetadataClosure))?;
+        .map_err(|error| {
+            mark_verify_failed(&timings);
+            tag_hydration_error(error, HydrationSubstage::MetadataClosure)
+        })?;
+    timings
+        .lock()
+        .unwrap()
+        .record_metadata_complete(elapsed_ms(started_at));
     tracing::debug!(
         target: "scorpiofs::workspace::performance",
         metadata_sync = ?sync.meters(),
@@ -44,8 +77,14 @@ pub(crate) async fn hydrate_workspace(
         (closure, retained)
     })
     .await
-    .map_err(|_| SnapshotError::new(SnapshotErrorCode::Internal, "cache root worker failed"))?;
-    retained?;
+    .map_err(|_| {
+        mark_verify_failed(&timings);
+        SnapshotError::new(SnapshotErrorCode::Internal, "cache root worker failed")
+    })?;
+    if let Err(error) = retained {
+        mark_verify_failed(&timings);
+        return Err(error);
+    }
     if super::cache::pressure(scope.to_path_buf()).await? {
         // Busy or unknown sibling owners remain protected. The capacity
         // admission below still decides whether this hydration can proceed.
@@ -57,40 +96,61 @@ pub(crate) async fn hydrate_workspace(
     // sync_snapshot has dropped the scope-index transaction before hydration
     // acquires this owner's durable publication lock. Cached pages remain
     // hints; this exact fixed root has been proved including empty directories.
-    if !reader.capabilities().features.objects {
+    let result = if !reader.capabilities().features.objects {
         let result = trace_async(
             "hydrate_without_objects",
             store.hydrate_snapshot_from_closure(reader, &closure),
         )
         .await;
         store.trace_verification_meters("hydration_without_objects");
-        return result
-            .map_err(|error| tag_hydration_error(error, HydrationSubstage::HydrationCommit));
+        result.map_err(|error| tag_hydration_error(error, HydrationSubstage::HydrationCommit))
+    } else {
+        let batches = reader.clone();
+        let large = reader.clone();
+        let result = trace_async(
+            "hydrate_content_and_commit",
+            store.hydrate_snapshot_content_batches(
+                reader,
+                &closure,
+                2,
+                2,
+                move |files| {
+                    let reader = batches.clone();
+                    Box::pin(async move { reader.read_content_batch(&files).await })
+                },
+                move |file| {
+                    let reader = large.clone();
+                    // The durable core bypasses this compatibility callback for
+                    // chunk-capable large files and streams verified ranges to CAS.
+                    Box::pin(async move { reader.read_content(&file, false).await })
+                },
+            ),
+        )
+        .await;
+        store.trace_verification_meters("hydration");
+        result.map_err(|error| tag_hydration_error(error, HydrationSubstage::HydrationCommit))
+    };
+    let now_ms = elapsed_ms(started_at);
+    {
+        let mut t = timings.lock().unwrap();
+        match &result {
+            Ok(report)
+                if report.complete && report.completion_kind == CompletionKind::FullSnapshot =>
+            {
+                t.record_content_complete(now_ms);
+                t.record_durable_complete(now_ms);
+            }
+            _ => {
+                t.mark_verify_failed();
+            }
+        }
+        tracing::debug!(
+            target: "scorpiofs::workspace::performance",
+            phase_timings = ?*t,
+            "workspace hydration phase timings"
+        );
     }
-    let batches = reader.clone();
-    let large = reader.clone();
-    let result = trace_async(
-        "hydrate_content_and_commit",
-        store.hydrate_snapshot_content_batches(
-            reader,
-            &closure,
-            2,
-            2,
-            move |files| {
-                let reader = batches.clone();
-                Box::pin(async move { reader.read_content_batch(&files).await })
-            },
-            move |file| {
-                let reader = large.clone();
-                // The durable core bypasses this compatibility callback for
-                // chunk-capable large files and streams verified ranges to CAS.
-                Box::pin(async move { reader.read_content(&file, false).await })
-            },
-        ),
-    )
-    .await;
-    store.trace_verification_meters("hydration");
-    result.map_err(|error| tag_hydration_error(error, HydrationSubstage::HydrationCommit))
+    result
 }
 
 #[cfg(test)]
@@ -1846,5 +1906,55 @@ mod tests {
         assert_eq!(report.completion_kind, CompletionKind::FullSnapshot);
         assert_eq!(server.fixture.object_calls.load(Ordering::SeqCst), 0);
         assert_eq!(server.fixture.raw_calls.load(Ordering::SeqCst), 192);
+    }
+
+    #[tokio::test]
+    async fn phase_timings_record_success_and_suppress_durable_on_hydration_failure() {
+        let server = Server::new(Fixture::new(true, false, false)).await;
+        server.fixture.fail_objects.store(true, Ordering::SeqCst);
+        let reader = server.reader().await;
+        let temp = tempfile::tempdir().unwrap();
+        let store = DurableStore::open_for_workspace(
+            temp.path(),
+            "11111111-2222-4333-8444-555555555505",
+            &reader,
+        )
+        .unwrap();
+        let failed_timings = Arc::new(StdMutex::new(PhaseTimings::new()));
+        let err = hydrate_workspace_with_timings(
+            &store,
+            &reader,
+            Instant::now(),
+            Arc::clone(&failed_timings),
+        )
+        .await
+        .unwrap_err();
+        assert_ne!(err.message, "");
+        {
+            let t = failed_timings.lock().unwrap();
+            assert!(t.t_metadata_complete_ms.is_some());
+            assert!(t.failed);
+            assert_eq!(t.t_durable_complete_ms, None);
+            assert_eq!(t.durable_complete_ms(), None);
+        }
+
+        server.fixture.fail_objects.store(false, Ordering::SeqCst);
+        let ok_timings = Arc::new(StdMutex::new(PhaseTimings::new()));
+        let report = hydrate_workspace_with_timings(
+            &store,
+            &reader,
+            Instant::now(),
+            Arc::clone(&ok_timings),
+        )
+        .await
+        .unwrap();
+        assert!(report.complete);
+        assert_eq!(report.completion_kind, CompletionKind::FullSnapshot);
+        let t = ok_timings.lock().unwrap();
+        assert!(!t.failed);
+        assert!(t.t_metadata_complete_ms.is_some());
+        assert!(t.t_content_complete_ms.is_some());
+        assert!(t.t_durable_complete_ms.is_some());
+        assert!(t.durable_complete_ms().is_some());
     }
 }

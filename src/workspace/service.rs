@@ -7,7 +7,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex as StdMutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use tokio::{
@@ -22,7 +22,7 @@ use crate::snapshot::{
     stage::{trace_async, trace_blocking, trace_sync},
     upper_diff::{scan_upper, DiffLimits},
     CacheLimits, CompletionKind, DurableStore, HydrateReport, LocalPinState, MetadataProofLimits,
-    Mst2Client, SnapshotError, SnapshotErrorCode, SnapshotReader,
+    Mst2Client, PhaseTimings, SnapshotError, SnapshotErrorCode, SnapshotReader,
 };
 
 pub struct WorkspaceConfig {
@@ -71,6 +71,8 @@ struct Runtime {
     mount: Option<WorkspaceMount>,
     mount_state: MountState,
     hydration_state: HydrationState,
+    started_at: Instant,
+    phase_timings: Arc<StdMutex<PhaseTimings>>,
     hydrate: Option<JoinHandle<Result<HydrateReport, SnapshotError>>>,
     directory_identity: Option<(u64, u64)>,
     upper_identity: Option<(u64, u64)>,
@@ -90,6 +92,8 @@ impl Default for Runtime {
             mount: None,
             mount_state: MountState::Creating,
             hydration_state: HydrationState::Idle,
+            started_at: Instant::now(),
+            phase_timings: Arc::new(StdMutex::new(PhaseTimings::new())),
             hydrate: None,
             directory_identity: None,
             upper_identity: None,
@@ -382,6 +386,7 @@ impl WorkspaceService {
             let result = service.prepare(&workspace, &mut runtime, &request).await;
             if let Err(error) = result {
                 runtime.mount_state = MountState::Failed;
+                runtime.phase_timings.lock().unwrap().mark_verify_failed();
                 runtime.last_error = Some(error.to_string());
                 // Retain every partial native/cache owner for observable retry.
                 return Err(WorkspaceError::new(
@@ -548,6 +553,21 @@ impl WorkspaceService {
         .await?;
         check_private_paths(workspace, runtime)?;
         runtime.mount_state = MountState::Mounted;
+        {
+            let elapsed_ms = runtime
+                .started_at
+                .elapsed()
+                .as_millis()
+                .min(u64::MAX as u128) as u64;
+            let mut timings = runtime.phase_timings.lock().unwrap();
+            timings.record_mount(elapsed_ms);
+            timings.record_first_useful(elapsed_ms);
+            tracing::debug!(
+                target: "scorpiofs::workspace::performance",
+                phase_timings = ?*timings,
+                "workspace mount phase timings"
+            );
+        }
         if let Some(permit) = full_permit {
             spawn_hydrate(workspace, runtime, permit);
         }
@@ -1022,6 +1042,8 @@ impl WorkspaceService {
 fn spawn_hydrate(workspace: &Workspace, runtime: &mut Runtime, permit: OwnedSemaphorePermit) {
     let reader = runtime.reader.as_ref().unwrap().clone();
     let store = runtime.store.as_ref().unwrap().clone();
+    let started_at = runtime.started_at;
+    let phase_timings = Arc::clone(&runtime.phase_timings);
     runtime.hydration_state = HydrationState::Running;
     let span = tracing::debug_span!(
         target: "scorpiofs::workspace::performance",
@@ -1034,7 +1056,13 @@ fn spawn_hydrate(workspace: &Workspace, runtime: &mut Runtime, permit: OwnedSema
     runtime.hydrate = Some(tokio::spawn(
         async move {
             let _permit = permit;
-            super::hydrate::hydrate_workspace(&store, &reader).await
+            super::hydrate::hydrate_workspace_with_timings(
+                &store,
+                &reader,
+                started_at,
+                phase_timings,
+            )
+            .await
         }
         .instrument(span),
     ));
@@ -1054,10 +1082,24 @@ async fn reconcile_hydrate(runtime: &mut Runtime, cancel: bool) {
         Ok(Ok(report))
             if report.complete && report.completion_kind == CompletionKind::FullSnapshot =>
         {
+            let elapsed_ms = runtime
+                .started_at
+                .elapsed()
+                .as_millis()
+                .min(u64::MAX as u128) as u64;
+            runtime
+                .phase_timings
+                .lock()
+                .unwrap()
+                .record_durable_complete(elapsed_ms);
             HydrationState::Complete
         }
-        Ok(Ok(_)) => HydrationState::Idle,
+        Ok(Ok(_)) => {
+            runtime.phase_timings.lock().unwrap().mark_verify_failed();
+            HydrationState::Idle
+        }
         Ok(Err(error)) => {
+            runtime.phase_timings.lock().unwrap().mark_verify_failed();
             let stage =
                 crate::snapshot::durable::hydration_error_label(&error).unwrap_or("hydration_task");
             // Keep the stable snapshot code for automation while exposing only
@@ -1067,12 +1109,21 @@ async fn reconcile_hydrate(runtime: &mut Runtime, cancel: bool) {
             runtime.last_error = Some(format!("{:?}: {stage}", error.code));
             HydrationState::Failed
         }
-        Err(error) if error.is_cancelled() => HydrationState::Cancelled,
+        Err(error) if error.is_cancelled() => {
+            runtime.phase_timings.lock().unwrap().mark_verify_failed();
+            HydrationState::Cancelled
+        }
         Err(_error) => {
+            runtime.phase_timings.lock().unwrap().mark_verify_failed();
             runtime.last_error = Some("Internal: hydration_task".to_owned());
             HydrationState::Failed
         }
     };
+    tracing::debug!(
+        target: "scorpiofs::workspace::performance",
+        phase_timings = ?*runtime.phase_timings.lock().unwrap(),
+        "workspace hydration reconciled"
+    );
     runtime.hydrate = None;
 }
 
