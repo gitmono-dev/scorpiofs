@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 import zipfile
 
 from crate_session import CrateStore
@@ -70,6 +71,18 @@ class StoreTests(unittest.TestCase):
         for reader in (store, self.store()):
             with self.assertRaises(ValueError):
                 reader.require(1, "libone.so", lambda: self.src)
+
+    def test_resident_rejects_same_size_corruption_with_identical_stamp(self):
+        store = self.store()
+        args = (1, "libone.so", lambda: self.src)
+        blob, _ = store.require(*args)
+        with patch("crate_session.stamp", return_value=store.last[2]):
+            self.assertEqual(store.require(*args)[1]["status"], "resident")
+            blob.chmod(0o600)
+            blob.write_bytes(b"evil")
+            blob.chmod(0o400)
+            with self.assertRaisesRegex(ValueError, "changed in an active session"):
+                store.require(*args)
 
     @staticmethod
     def fail_producer():

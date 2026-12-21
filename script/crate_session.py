@@ -270,13 +270,19 @@ class CrateStore:
             checkpoint(self.root / "crates" / dep["key"], path, dep["sha256"],
                        group=chunks.family(self.context, path.name))
 
+    def _digest(self, path):
+        if self.casfs and path.is_relative_to(self.live):
+            return mapped_sha(path)
+        return action.digest(path)
+
     def require(self, recipe, name, produce):
         if Path(name).name != name or not name.endswith((".so", ".rlib", ".rmeta")):
             raise ValueError("expected a single Rust library filename")
         key = action.key([self.context, recipe, name])
         if self.last and self.last[0] == key:
             _, path, token, sha = self.last
-            if stamp(path) != token:
+            # A same-size rewrite can complete within one filesystem timestamp tick.
+            if stamp(path) != token or self._digest(path) != sha or stamp(path) != token:
                 raise ValueError("crate changed in an active session")
             return path, dict(key=key, sha256=sha, status="resident", wait_s=0)
 
@@ -341,7 +347,7 @@ class CrateStore:
             raise ValueError("oversized crate manifest")
         token = stamp(path)
         if status != "executed":
-            sha = (mapped_sha(path) if self.casfs and target == hot else action.digest(path))
+            sha = self._digest(path)
         if (json.loads(manifest.read_bytes()) != action.record(key, sha, 0o400)
                 or stamp(path) != token):
             raise ValueError("crate verification failed")
