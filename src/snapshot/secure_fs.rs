@@ -150,6 +150,7 @@ fn open_anchored(path: &Path, flags: libc::c_int) -> io::Result<File> {
         OsStr::new(".")
     };
     let mut parent = open_directory(None, anchor)?;
+    let mut first_component = parent_path.is_absolute();
     for component in parent_path.components() {
         let part = match component {
             Component::RootDir | Component::CurDir => continue,
@@ -157,7 +158,11 @@ fn open_anchored(path: &Path, flags: libc::c_int) -> io::Result<File> {
             Component::ParentDir => OsStr::new(".."),
             Component::Prefix(_) => return Err(io::ErrorKind::InvalidInput.into()),
         };
-        parent = open_directory(Some(&parent), part)?;
+        let follow_system_symlink = first_component
+            && cfg!(target_os = "macos")
+            && matches!(part.to_str(), Some("var" | "tmp" | "etc"));
+        parent = open_directory_component(&parent, part, follow_system_symlink)?;
+        first_component = false;
     }
 
     let name = CString::new(name.as_bytes()).map_err(|_| io::ErrorKind::InvalidInput)?;
@@ -185,6 +190,20 @@ fn open_directory(parent: Option<&File>, name: &OsStr) -> io::Result<File> {
             None => libc::open(name.as_ptr(), flags),
         }
     };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn open_directory_component(parent: &File, name: &OsStr, follow_symlink: bool) -> io::Result<File> {
+    let name = CString::new(name.as_bytes()).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let mut flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    if !follow_symlink {
+        flags |= libc::O_NOFOLLOW;
+    }
+    let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -267,10 +286,7 @@ pub(crate) fn prepare_current_regular(
 ) -> io::Result<Option<PreparedRemoval>> {
     use std::{
         ffi::CString,
-        os::{
-            fd::{AsRawFd, FromRawFd},
-            unix::ffi::OsStrExt,
-        },
+        os::fd::{AsRawFd, FromRawFd},
         path::Component,
     };
     if !directory.is_absolute()
@@ -295,23 +311,16 @@ pub(crate) fn prepare_current_regular(
         return Err(io::Error::last_os_error());
     }
     let mut parent = unsafe { File::from_raw_fd(fd) };
+    let mut first_component = true;
     for component in directory.components() {
         match component {
             Component::RootDir | Component::CurDir => continue,
             Component::Normal(part) => {
-                let part = CString::new(part.as_bytes())
-                    .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-                let fd = unsafe {
-                    libc::openat(
-                        parent.as_raw_fd(),
-                        part.as_ptr(),
-                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                    )
-                };
-                if fd < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                parent = unsafe { File::from_raw_fd(fd) };
+                let follow_system_symlink = first_component
+                    && cfg!(target_os = "macos")
+                    && matches!(part.to_str(), Some("var" | "tmp" | "etc"));
+                parent = open_directory_component(&parent, part, follow_system_symlink)?;
+                first_component = false;
             }
             _ => return Err(io::Error::from(io::ErrorKind::InvalidInput)),
         }
