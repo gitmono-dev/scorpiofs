@@ -179,11 +179,12 @@ def publish(ready, cold, seal, *, budget=None):
             with gzip.GzipFile(filename="", fileobj=dst, mode="wb", compresslevel=1, mtime=0) as z:
                 write_record(z, seal)
                 pack(ready / "data", z)
+            dst.flush()
             f.seek(32)
             value = checksum(f, cold.name)
             f.seek(0)
             dst.write(value)
-            f.flush()
+            dst.flush()
             os.fsync(f.fileno())
         os.replace(target, cold / "archive")
         sync_dir(cold)

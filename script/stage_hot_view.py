@@ -95,7 +95,29 @@ def _read_at(parent, leaf, maximum, reserve):
     return st, data
 
 
-def stage(source, repo, tree, files, parent, forks=0, budget=128 << 20, *, jobs=1):
+def _restore(view, stamps):
+    for name, ns in stamps:
+        file = view / name
+        os.utime(file, ns=(file.stat().st_atime_ns, ns), follow_symlinks=False)
+        if file.stat().st_mtime_ns != ns:
+            raise ValueError("cannot represent source mtime")
+
+
+def _views(root, forks, key, stamps):
+    views = []
+    for idx in range(forks):
+        view = root / f"view-{idx}"
+        view.mkdir()
+        os.setxattr(view, "casfs.hash", key)
+        _restore(view, stamps)
+        if os.getxattr(view, "casfs.hash") != key:
+            raise ValueError("CASFS tree changed during metadata restoration")
+        views.append(str(view))
+    return views
+
+
+def stage(source, repo, tree, files, parent, forks=0, budget=128 << 20, *,
+          jobs=1, seeds=None, scope=None):
     source, parent = Path(source).resolve(strict=True), Path(parent).resolve(strict=True)
     if parent.is_relative_to(source) or not 0 <= forks <= 64 or budget < 1:
         raise ValueError("invalid staging root, fork count or byte budget")
@@ -104,6 +126,8 @@ def stage(source, repo, tree, files, parent, forks=0, budget=128 << 20, *, jobs=
     names = sorted(set(files))
     if not names or len(names) > 16384:
         raise ValueError("expected 1 to 16384 distinct paths")
+    if (seeds is None) != (scope is None) or (seeds is not None and not forks):
+        raise ValueError("CASFS seeds need forks and a scope")
     algo, rows = inventory(repo, tree)
     if forks:
         fs = subprocess.check_output(["findmnt", "-nro", "FSTYPE", "-T", parent]).strip()
@@ -113,6 +137,22 @@ def stage(source, repo, tree, files, parent, forks=0, budget=128 << 20, *, jobs=
         raise RuntimeError("requires fd-based directory cleanup")
     root = Path(tempfile.mkdtemp(prefix="scorpio-hot-", dir=parent))
     try:
+        if seeds is not None:
+            from casfs_seeds import pinned
+
+            for name in names:
+                _parts(name)
+                if name not in rows:
+                    raise ValueError(f"not a regular tracked input: {name!r}")
+
+            def create(folder):
+                return stage(source, repo, tree, names, folder, budget=budget, jobs=jobs)
+
+            key, total, stamps, status = pinned(
+                seeds, scope, source, parent, tree, names, rows, budget, create)
+            return dict(git_tree=tree, algorithm=algo, files=len(names), logical_bytes=total,
+                        casfs_tree=key.decode("ascii"), casfs_seed=status, root=str(root),
+                        views=_views(root, forks, key, stamps))
         hot = root / "hot"
         hot.mkdir()
         total = 0
@@ -165,29 +205,11 @@ def stage(source, repo, tree, files, parent, forks=0, budget=128 << 20, *, jobs=
             with ThreadPoolExecutor(max_workers=jobs) as pool:
                 stamps = [item for group in pool.map(copy_chunk, chunks) for item in group]
 
-        def restore(view):
-            for name, ns in stamps:
-                file = view / name
-                os.utime(file, ns=(file.stat().st_atime_ns, ns), follow_symlinks=False)
-                if file.stat().st_mtime_ns != ns:
-                    raise ValueError("cannot represent source mtime")
-
-        restore(hot)
-        views = []
-        key = None
-        if forks:
-            key = os.getxattr(hot, "casfs.hash")
-            for idx in range(forks):
-                view = root / f"view-{idx}"
-                view.mkdir()
-                os.setxattr(view, "casfs.hash", key)
-                restore(view)
-                if os.getxattr(view, "casfs.hash") != key:
-                    raise ValueError("CASFS tree changed during metadata restoration")
-                views.append(str(view))
+        _restore(hot, stamps)
+        key = os.getxattr(hot, "casfs.hash") if forks else None
         return dict(git_tree=tree, algorithm=algo, files=len(names), logical_bytes=total,
                     casfs_tree=key.decode("ascii") if key else None,
-                    root=str(root), views=views or [str(hot)])
+                    root=str(root), views=_views(root, forks, key, stamps) or [str(hot)])
     except BaseException:
         shutil.rmtree(root)
         raise
@@ -200,6 +222,8 @@ def main():
     p.add_argument("--tree", required=True, help="full ID of the Git tree corresponding to source")
     p.add_argument("--paths", type=Path, required=True, help="one relative path per line")
     p.add_argument("--parent", type=Path, required=True, help="private directory outside source")
+    p.add_argument("--casfs-seeds", type=Path, help="private CASFS directory for pinned projections")
+    p.add_argument("--casfs-scope", help="trusted immutable snapshot namespace")
     p.add_argument("--casfs-forks", type=int, default=0)
     p.add_argument("--max-bytes", type=int, default=128 << 20)
     p.add_argument("--read-jobs", type=int, default=1)
@@ -208,7 +232,8 @@ def main():
         p.error("run as the unprivileged mount owner")
     names = [os.fsdecode(s) for s in args.paths.read_bytes().split(b"\n") if s]
     result = stage(args.source, args.repo, args.tree, names, args.parent,
-                   args.casfs_forks, args.max_bytes, jobs=args.read_jobs)
+                   args.casfs_forks, args.max_bytes, jobs=args.read_jobs,
+                   seeds=args.casfs_seeds, scope=args.casfs_scope)
     print(json.dumps(result))
 
 

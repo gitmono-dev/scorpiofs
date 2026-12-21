@@ -150,7 +150,89 @@ def history(fd, reused=None):
         fcntl.flock(fd, fcntl.LOCK_UN)
 
 
-def adaptive(root, action, family, dest, build):
+class SmallActions:
+    """One scope-local WAL for admitted tiny binaries and their receipts.
+
+    Keep one connection for the session, so a wave of concurrent compilers
+    appends to the same log instead of checkpointing after each publication.
+    Larger objects and legacy hits still use the regular object store.
+    """
+    limit = 64 << 10
+
+    def __init__(self, root):
+        self.root = root
+        self.db = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        if self.db is not None:
+            self.db.close()
+
+    def connect(self):
+        if self.db is not None:
+            return self.db
+        import sqlite3
+
+        path = self.root / "small-v1.db"
+        fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            # Changing journal mode races other first-time openers.
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            if os.path.lexists(path):
+                st = regular(path)
+                if st.st_uid != os.geteuid() or st.st_nlink != 1:
+                    raise ValueError("expected a private action database")
+            db = sqlite3.connect(path, timeout=30)
+            try:
+                db.execute("PRAGMA trusted_schema=OFF")
+                if db.execute("PRAGMA journal_mode=WAL").fetchone() != ("wal",):
+                    raise ValueError("small action cache requires local WAL support")
+                db.execute("PRAGMA synchronous=NORMAL")
+                db.execute("CREATE TABLE IF NOT EXISTS outputs ("
+                           "id TEXT PRIMARY KEY, manifest BLOB NOT NULL, data BLOB NOT NULL"
+                           ") WITHOUT ROWID")
+                self.db = db
+            except BaseException:
+                db.close()
+                raise
+        finally:
+            os.close(fd)
+        return self.db
+
+    def read(self, action, dest):
+        row = self.connect().execute(
+            "SELECT manifest, data FROM outputs WHERE id=?", (action,)).fetchone()
+        if row is None:
+            return None
+        raw, data = row
+        sha = hashlib.sha256(data).hexdigest()
+        mode = json.loads(raw)["mode"]
+        if (len(data) > self.limit or mode not in (0o644, 0o755)
+                or raw != encode(record(action, sha, mode))):
+            raise ValueError("invalid packed action")
+        with tempfile.TemporaryDirectory(dir=dest.parent) as folder:
+            pending = Path(folder) / "output"
+            pending.write_bytes(data)
+            pending.chmod(mode)
+            pending.replace(dest)
+        return sha
+
+    def put(self, action, result, sha, mode):
+        if regular(result).st_size > self.limit:
+            return False
+        with result.open("rb") as src:
+            data = src.read(self.limit + 1)
+        if len(data) > self.limit or hashlib.sha256(data).hexdigest() != sha:
+            raise ValueError("output changed during packing")
+        with self.connect() as db:
+            db.execute("INSERT INTO outputs VALUES(?, ?, ?)",
+                       (action, encode(record(action, sha, mode)), data))
+        return True
+
+
+def adaptive(root, action, family, dest, build, *, small=None):
     """After a streak of unique builds, admit only results with a waiter."""
     actions = private(root / "actions", True)
     slot = actions / action
@@ -185,6 +267,12 @@ def adaptive(root, action, family, dest, build):
                     history(hint, True)
                     return "joined" if joined else "hit", sha, wait
 
+            if small is not None:
+                sha = small.read(action, dest)
+                if sha is not None:
+                    history(hint, True)
+                    return "joined" if joined else "hit", sha, wait
+
             if history(hint) and not joined and not slot.exists():
                 result, sha, mode = build()
                 try:
@@ -205,6 +293,19 @@ def adaptive(root, action, family, dest, build):
                     result.replace(dest)
                     return "private", sha, wait
 
+            if small is not None and not os.path.lexists(slot):
+                # The per-action gate stays locked through the transaction.
+                built = build()
+                result, sha, mode = built
+                if small.put(action, result, sha, mode):
+                    copy_out(result, dest, sha, mode)
+                    history(hint, joined)
+                    return "executed", sha, wait
+
+                def completed_large():
+                    return built
+
+                build = completed_large
             status, sha, delay = acquire(private(slot, True), objects, dest, build)
             history(hint, status != "executed" or joined)
             return status, sha, wait + delay

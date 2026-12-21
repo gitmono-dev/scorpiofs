@@ -311,7 +311,8 @@ def batch(args, root, stack):
 
     stage_start = time.monotonic()
     hot = stage(args.source, args.repo, args.tree, names, projection,
-                forks=int(choice == "shared-casfs"), budget=args.max_bytes, jobs=args.read_jobs)
+                forks=int(choice == "shared-casfs"), budget=args.max_bytes, jobs=args.read_jobs,
+                seeds=args.casfs_seeds, scope=args.casfs_scope)
     inputs = Path(hot["views"][0])
     if projection != root:
         # Keep the verified tree on its own filesystem. Each namespace
@@ -430,6 +431,7 @@ def batch(args, root, stack):
                             verify_s=done - finished, private_bytes=size - base_bytes,
                             output_bytes=size, sample_cleanup_s=time.monotonic() - done))
     return dict(tree=args.tree, files=hot["files"], workspaces=args.workspaces,
+                casfs_seed=hot.get("casfs_seed"), casfs_tree=hot["casfs_tree"],
                 input_storage=("tmpfs" if args.tmpfs_inputs else
                                "casfs" if choice == "shared-casfs" else "parent"),
                 metacopy=metacopy, batches=args.batches, batch_results=samples,
@@ -481,6 +483,8 @@ def main():
     inputs.add_argument("--tmpfs-inputs", type=Path,
                         help="stage the verified input tree in an existing private tmpfs directory")
     inputs.add_argument("--casfs-parent", type=Path, help="existing private CASFS staging directory")
+    p.add_argument("--casfs-seeds", type=Path, help="private CASFS directory for pinned projections")
+    p.add_argument("--casfs-scope", help="trusted immutable snapshot namespace")
     p.add_argument("command", nargs=argparse.REMAINDER)
     args = p.parse_args()
     if args.command[:1] == ["--"]:
@@ -492,6 +496,9 @@ def main():
             or Path(args.artifact).is_absolute()
             or any(c in ("", ".", "..") for c in args.artifact.split("/"))):
         p.error("invalid command, user, count, mount path or artifact")
+    if ((args.casfs_seeds is None) != (args.casfs_scope is None)
+            or (args.casfs_seeds is not None and args.strategy != "shared-casfs")):
+        p.error("pinned CASFS inputs need shared-casfs, --casfs-seeds and --casfs-scope")
     if args.strategy == "shared-casfs" and args.casfs_parent is None:
         p.error("shared-casfs needs --casfs-parent")
     if (args.base_cache is not None) != bool(args.cache_scope):
@@ -510,7 +517,7 @@ def main():
         import upper_storage
 
         args.tmpfs_inputs = upper_storage.input_dir(args)
-    if args.private_layers and args.strategy != "shared":
+    if args.private_layers and args.strategy not in ("shared", "shared-casfs"):
         p.error("private layers require explicit shared output mode")
     if args.history_dir is not None:
         if args.history_dir.resolve().is_relative_to(args.source.resolve(strict=True)):

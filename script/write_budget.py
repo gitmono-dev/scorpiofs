@@ -34,10 +34,25 @@ class WriteBudget:
 
 
 class ArchiveWriter:
-    """gzip only needs write() when passed an explicit filename."""
+    """Coalesce tiny gzip records before charging bounded device writes."""
     def __init__(self, stream, budget):
         self.stream = stream
         self.budget = budget
+        self.pending = bytearray()
 
     def write(self, data):
-        return self.budget.write(self.stream, data)
+        size = len(data)
+        buf = memoryview(data)
+        while buf:
+            take = min(len(buf), self.budget.chunk - len(self.pending))
+            self.pending.extend(buf[:take])
+            buf = buf[take:]
+            if len(self.pending) == self.budget.chunk:
+                self.flush()
+        return size
+
+    def flush(self):
+        if self.pending:
+            self.budget.write(self.stream, self.pending)
+            self.pending.clear()
+        self.stream.flush()

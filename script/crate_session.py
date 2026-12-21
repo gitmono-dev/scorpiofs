@@ -15,6 +15,7 @@ import stat
 import subprocess
 import tempfile
 import time
+import zlib
 
 import build_action as action
 
@@ -55,6 +56,48 @@ def unpack(slot, name, dest, expected=None):
     return sha
 
 
+def compression_level(path, size):
+    """Sample spread-out blocks. Stored DEFLATE keeps the v1 reader compatible."""
+    block = 32768
+    if size < 4 * block:
+        return 1
+    with path.open("rb") as src:
+        encoded = 0
+        for i in range(4):
+            src.seek(i * (size - block) // 3)
+            encoded += len(zlib.compress(src.read(block), 1))
+    return 0 if encoded >= 4 * block * 0.95 else 1
+
+
+def write_checkpoint(raw, path, header, level):
+    h = hashlib.sha256()
+    with path.open("rb") as src:
+        # Independent gzip members can be encoded in parallel and are readable
+        # by gzip.open(), including older exporters. Bound the in-flight input.
+        if level and header[2] >= 16 << 20:
+            from concurrent.futures import ThreadPoolExecutor
+
+            pending = []
+            with ThreadPoolExecutor(2) as pool:
+                prefix = action.encode(header) + b"\n"
+                for buf in iter(lambda: src.read(2 << 20), b""):
+                    h.update(buf)
+                    pending.append(pool.submit(gzip.compress, prefix + buf, level, mtime=0))
+                    prefix = b""
+                    if len(pending) == 3:
+                        raw.write(pending.pop(0).result())
+                for job in pending:
+                    raw.write(job.result())
+        else:
+            with gzip.GzipFile(filename="", mode="wb", fileobj=raw,
+                               mtime=0, compresslevel=level) as z:
+                z.write(action.encode(header) + b"\n")
+                for buf in iter(lambda: src.read(1 << 20), b""):
+                    h.update(buf)
+                    z.write(buf)
+    return h.hexdigest()
+
+
 def checkpoint(slot, path, sha):
     """One publisher per key. Readers may use a verified hot file meanwhile."""
     fd = os.open(slot, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -71,15 +114,10 @@ def checkpoint(slot, path, sha):
             return
         with tempfile.TemporaryDirectory(dir=slot) as tmp:
             pending = Path(tmp) / "compressed"
-            h = hashlib.sha256()
-            with pending.open("xb") as raw:
-                with gzip.GzipFile(filename="", mode="wb", fileobj=raw,
-                                   mtime=0, compresslevel=1) as z, path.open("rb") as src:
-                    z.write(action.encode(header) + b"\n")
-                    for buf in iter(lambda: src.read(1 << 20), b""):
-                        h.update(buf)
-                        z.write(buf)
-                if h.hexdigest() != sha or stamp(path) != token:
+            level = compression_level(path, token[2])
+            with pending.open("xb", buffering=256 << 10) as raw:
+                actual = write_checkpoint(raw, path, header, level)
+                if actual != sha or stamp(path) != token:
                     raise ValueError("crate changed during checkpoint")
                 raw.flush()
                 os.fchmod(raw.fileno(), 0o400)
@@ -253,6 +291,7 @@ class RustcSession:
                             if i and argv[i-1] == "--extern" and v.endswith("=" + str(self.library))]
         self.env, self.leaf_env = dict(env), dict(env, **leaf_env)
         self.adaptive = adaptive
+        self.small = None
         self.tools = [Path(x[0]) for x in (self.producer, self.argv)]
         self.strip_debug = strip_debug
         if strip_debug:
@@ -321,7 +360,8 @@ class RustcSession:
 
             root = self.store.root
             if self.adaptive:
-                status, sha, wait = action.adaptive(root, key, self.plan, dest, compile_leaf)
+                status, sha, wait = action.adaptive(root, key, self.plan, dest, compile_leaf,
+                                                    small=self.small)
             else:
                 objects = action.private(root / "objects", True)
                 slot = action.private(action.private(root / "actions", True) / key, True)

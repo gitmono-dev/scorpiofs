@@ -159,3 +159,62 @@ hot pool. It verifies the scope and exact library digest from the selected
 receipt before publishing the private pair. Use the updated export tool
 for compressed entries. For local recovery keep the disk cache, session archive and receipts.
 The existing immutable runtime dependencies must still be available.
+
+## Reusing a CASFS directory projection
+
+Use an existing, private CASFS mount owned by the build user. The controller
+does not install modules, mount a filesystem, or fetch data from a remote
+provider. For a previously authorized, immutable Git SHA-1 snapshot, create
+a mode-0700 directory on that mount and pass these additional arguments to
+`build_view.py`:
+
+```sh
+--strategy shared-casfs --casfs-parent /casfs/work \
+--casfs-seeds /casfs/seeds --casfs-scope team/repo/toolchain-snapshot
+```
+
+The standalone `stage_hot_view.py` uses the two seed arguments with
+`--parent /casfs/work --casfs-forks 1`. A build invocation forks one
+verified source directory and shares it read-only under independent
+OverlayFS uppers. No writable build directory or Cargo home is shared.
+Seeded mode pins the first verified snapshot, including source timestamps.
+The identity includes the exact scope, Git tree and sorted path selection.
+On a hit the pinned Git snapshot is authoritative. Local checkout edits or
+new mtimes are intentionally ignored. Change the tree for new content or the
+scope to start a new timestamp epoch. Leave off both seed arguments to read
+and verify every checkout again. Never share a writable seed directory with
+an untrusted principal.
+
+The first publisher verifies regular files, executable bits, Git blob IDs,
+byte budget and the projected Git tree before renaming a complete directory
+under an exclusive publisher lock. A warm lookup recomputes the subset tree
+ID from the Git inventory, checks the sealed timestamp index, retained
+directory hash and byte limit, then sets `casfs.hash` on a new directory.
+The output includes `casfs_seed` (published or hit) and `casfs_tree`.
+Timestamp restoration still visits files. A damaged or unavailable seed
+fails closed. No live seed is replaced or garbage-collected. CASFS local
+mount lifetime bounds reuse, and pinning does not back up the object cache.
+
+## Adaptive storage and batched writes
+
+* With `--crate-tmpfs`, checkpoint writers sample four separated 32 KiB
+  ranges of libraries of at least 128 KiB. When trial compression saves
+  less than about 5%, level 0 stores bytes in the existing gzip container.
+  Compressible libraries use level 1. At 16 MiB and above two workers encode
+  ordered 2 MiB gzip members with at most three outstanding chunks. Existing
+  readers still validate the full restored SHA-256. Sampling chooses an
+  encoding and never determines identity.
+* In local Rust sessions using both `--action-policy adaptive` and
+  `--crate-tmpfs`, admitted leaf outputs up to 64 KiB and their receipts
+  go into a single SQLite database per scope. Concurrency uses the existing
+  full action key and process locks. WAL with NORMAL synchronization allows
+  concurrent readers and sequential log appends. A power loss can drop the
+  newest cache entries. Workspaces get independent copies after SHA-256 and
+  mode checks. Older entries and larger results retain the usual object
+  store. Other policies may rebuild a small result stored only in this
+  database. Use local storage with SQLite WAL support and Python sqlite3.
+* Paced incremental archives coalesce small writes up to the existing
+  budget chunk (at most 64 KiB) before throttling. Flush both the final
+  partial chunk and the checksum before fsync. A failed checkpoint does
+  not evict its source. The active-only benchmark can finish without any
+  idle spills. Validate that path separately before attributing device I/O.

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Buck2 local session entry point for explicit Rust edit plans."""
 import argparse
+from contextlib import ExitStack
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
@@ -14,6 +15,7 @@ import zipfile
 if __name__ == "__main__" and sys.flags.isolated:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from build_action import SmallActions
 from crate_session import CrateStore, RustcSession
 
 
@@ -25,7 +27,11 @@ def run(plan, store, output, adaptive, before=None, after=None):
     src = Path(recipe.pop("src"))
     out = Path(recipe.pop("out"))
     session = RustcSession(store, src, out, adaptive=adaptive, **recipe)
-    with tempfile.TemporaryDirectory(dir=output.parent) as scratch, ThreadPoolExecutor(1) as writer:
+    with ExitStack() as stack:
+        scratch = stack.enter_context(tempfile.TemporaryDirectory(dir=output.parent))
+        writer = stack.enter_context(ThreadPoolExecutor(1))
+        if adaptive and store.hot:
+            session.small = stack.enter_context(SmallActions(store.root))
         pending = {}
         def schedule(lib, dep):
             if store.hot and dep["key"] not in pending:
