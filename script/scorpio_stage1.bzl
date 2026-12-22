@@ -16,7 +16,7 @@ _unit = rule(impl = _unit_impl, attrs = {
     "pins": attrs.list(attrs.string()),
 })
 
-_Driver = provider(fields = ["lib", "receipt", "key"])
+Stage1Driver = provider(fields = ["lib", "receipt", "key"])
 
 def _driver_impl(ctx):
     key = ctx.attrs.root[_Unit].key
@@ -26,7 +26,7 @@ def _driver_impl(ctx):
                    ctx.attrs.plan, key, lib.as_output(), receipt.as_output())
     cmd.add(cmd_args(hidden = ctx.attrs.modules))
     ctx.actions.run(cmd, category = "scorpio_driver", local_only = True)
-    return [DefaultInfo(default_output = lib), _Driver(lib = lib, receipt = receipt, key = key)]
+    return [DefaultInfo(default_output = lib), Stage1Driver(lib = lib, receipt = receipt, key = key)]
 
 _driver = rule(impl = _driver_impl, attrs = {
     "root": attrs.dep(providers = [_Unit]),
@@ -37,7 +37,7 @@ _driver = rule(impl = _driver_impl, attrs = {
 })
 
 def _leaf_impl(ctx):
-    driver = ctx.attrs.driver[_Driver]
+    driver = ctx.attrs.driver[Stage1Driver]
     output = ctx.actions.declare_output("session.zip")
     cmd = cmd_args("/usr/bin/python3", "-I", "-B", ctx.attrs.runner, "leaf",
                    ctx.attrs.plan, driver.key, driver.lib, driver.receipt,
@@ -47,7 +47,7 @@ def _leaf_impl(ctx):
     return [DefaultInfo(default_output = output)]
 
 _leaf = rule(impl = _leaf_impl, attrs = {
-    "driver": attrs.dep(providers = [_Driver]),
+    "driver": attrs.dep(providers = [Stage1Driver]),
     "runner": attrs.source(),
     "plan": attrs.source(),
     "modules": attrs.list(attrs.source()),

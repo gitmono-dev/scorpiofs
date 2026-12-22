@@ -1,0 +1,74 @@
+"""Optional factorization for an explicit Rust launcher hook in a frozen VM.
+
+The driver and private object actions can proceed independently. Only the
+activation action produces files intended for consumption. Group members must
+belong to the same trusted coordinator and cache scope.
+"""
+
+load("//:scorpio_stage1.bzl","Stage1Driver","scorpio_stage1_graph")
+
+_Group = provider(fields = ["files"])
+
+def _factor(ctx):
+    driver = ctx.attrs.driver[Stage1Driver]
+    plan = ctx.attrs.plan
+    def invoke(role, source, args, ident, extra = []):
+        runner = ctx.attrs.runner
+        if ctx.attrs.packer and role in ("bridge", "activate"):
+            runner = ctx.attrs.packer
+            extra = extra + [ctx.attrs.runner]
+        cmd = cmd_args("/usr/bin/python3","-I","-B",runner,role,source)
+        cmd.add(args)
+        cmd.add(cmd_args(hidden = ctx.attrs.modules + extra))
+        ctx.actions.run(cmd,category = "scorpio_" + role, identifier = ident,local_only = True)
+    bridge = ctx.actions.declare_output("bridge.json")
+    invoke("bridge",plan,[driver.lib,driver.receipt,bridge.as_output()],"public")
+    verify = [driver.lib,driver.receipt,bridge]
+    files = {}
+    for member, request in ctx.attrs.members.items():
+        obj = ctx.actions.declare_output(member + "/private.o")
+        result = ctx.actions.declare_output(member + "/unbound.zip")
+        ready = ctx.actions.declare_output(member + "/verified.zip")
+        invoke("hook",request,[obj.as_output()],member,
+               [driver.lib] if ctx.attrs.mode == "audit" else [])
+        invoke("link",request,[bridge,obj,result.as_output()] +
+               ([] if ctx.attrs.mode == "project" else [driver.lib]),member)
+        verify.extend([request,result,ready.as_output()])
+        files[member] = ready
+    invoke("activate",plan,verify,"cohort")
+    return [DefaultInfo(default_outputs = files.values()),_Group(files = files)]
+
+_boundary = rule(impl = _factor, attrs = {
+    "driver": attrs.dep(providers = [Stage1Driver]),
+    "members": attrs.dict(attrs.string(),attrs.source()),
+    "mode": attrs.enum(["direct","project","audit"]),
+    "modules": attrs.list(attrs.source()),
+    "runner": attrs.source(),
+    "packer": attrs.option(attrs.source(), default = None),
+    "plan": attrs.source(),
+})
+
+def _member_impl(ctx):
+    return [DefaultInfo(default_output = ctx.attrs.group[_Group].files[ctx.attrs.member])]
+
+_member = rule(impl = _member_impl, attrs = {
+    "group": attrs.dep(providers = [_Group]),
+    "member": attrs.string(),
+})
+
+def scorpio_boundary_group(name,units,library,members,mode = "project",driver_runner = "stage1_action.py", packed = False):
+    packer = "stage1_packed.py" if packed else None
+    if packed:
+        if mode != "project":
+            fail("packed transport requires a projected link")
+        library = library + ".zst"
+        driver_runner = packer
+    scorpio_stage1_graph(name = name, units = units, library = library,
+                         members = {},runner = driver_runner)
+    group = name + "__boundary"
+    _boundary(name = group, driver = ":" + name + "__driver", members = members,
+              mode = mode, runner = "rustc_boundary.py", packer = packer, plan = "public.json",
+              modules = ["build_action.py","demand_elf.py","stage1_hook.py","stage1_driver.py",
+                         "stage1_action.py","crate_session.py","crate_chunks.py","capture_rust_link.py"])
+    for member in members:
+        _member(name = name + "-" + member, group = ":" + group, member = member)

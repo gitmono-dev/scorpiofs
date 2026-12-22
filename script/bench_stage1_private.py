@@ -41,6 +41,23 @@ def stats():
     return [512 * b[2], 512 * b[6]]
 
 
+def activity(cg):
+    vals = list(map(int, P("/sys/block/vda/stat").read_text().split()))
+    cpu = dict(line.split() for line in (cg / "cpu.stat").read_text().splitlines())
+    return dict(
+        cpu_us=int(cpu["usage_usec"]),
+        user_us=int(cpu["user_usec"]),
+        sys_us=int(cpu["system_usec"]),
+        read_ops=vals[0],
+        write_ops=vals[4],
+        io_ms=vals[9],
+    )
+
+
+def difference(a, b):
+    return {k: a[k] - b[k] for k in a}
+
+
 def mem(cg):
     d = dict(i.split() for i in (cg / "memory.stat").read_text().splitlines())
     return [int((cg / "memory.peak").read_text()), int(d["anon"]), int(d["file"])]
@@ -65,6 +82,17 @@ def main():
         raise SystemExit(
             "Run from a disposable, prepared VM lab: bench_stage1_private.py {old|new} LABEL FIRST LAST"
         )
+    strategy = os.environ.get("SCORPIO_BOUNDARY", "")
+    assert strategy in ("", "stock", "direct", "project", "audit")
+    packed = os.environ.get("SCORPIO_PACKED_DRIVER", "no")
+    if packed not in ("yes", "no") or (packed == "yes" and strategy != "project"):
+        raise ValueError("only a projected link can opt into a packed driver")
+    packed = packed == "yes"
+    if packed:
+        import stage1_packed as transport
+    split = strategy in ("direct", "project", "audit")
+    if strategy:
+        from stage1_hook import workload, sources
     stage = read("stage.json")
     env = stage["env"]
     src = P(env["PWD"])
@@ -97,6 +125,7 @@ def main():
         "/"
     )
     arm, label, a, b = sys.argv[1:]
+    assert not strategy or arm == "new"
     assert arm in ("old", "new") and re.fullmatch("[a-zA-Z0-9]+", label)
     assert 0 <= int(a) <= int(b) <= 20 and label != "wt"
     repo = P(__file__).resolve().parents[1]
@@ -168,7 +197,22 @@ def main():
             assert original == (repo / rel).read_bytes()
             (cell / f).write_bytes(original)
         for f in ["stage1_action.py", "scorpio_stage1.bzl", "observe_stage1.py"]:
-            shutil.copyfile(repo / "script" / f, cell / f)
+            if strategy == "stock":
+                original = sp.check_output(["git", "show", "dbe61e4:script/" + f], cwd=repo)
+                (cell / f).write_bytes(original)
+            else:
+                shutil.copyfile(repo / "script" / f, cell / f)
+        if packed:
+            shutil.copyfile(repo / "script/stage1_packed.py", cell / "stage1_packed.py")
+        if split:
+            for f in [
+                "rustc_boundary.py",
+                "stage1_hook.py",
+                "demand_elf.py",
+                "scorpio_boundary.bzl",
+                "capture_rust_link.py",
+            ]:
+                shutil.copyfile(repo / "script" / f, cell / f)
         (cell / ".buckconfig").write_text(
             "[cells]\n  root = .\n[project]\n  ignore = logs\n[scorpio]\n  cache = "
             + str(cache)
@@ -180,7 +224,16 @@ def main():
         )
         (cell / ".buckroot").touch()
 
+    if packed:
+        transport.attach(cache, scope, platform)
+        codec_sha = sha(transport.ZSTD.resolve(strict=True).read_bytes())
+    schedule = os.environ.get("SCORPIO_PRIVATE_SCHEDULE", "rolling")
+    if schedule not in ("rolling", "every") or (schedule == "every" and not strategy):
+        raise ValueError("unsupported private edit schedule")
+
     def edit(round_id, member):
+        if schedule == "every":
+            return round_id
         # Everyone has their own code. Roll groups of four; three full waves
         # and a short edit/undo sequence exercise differing kinds of reuse.
         last = 0
@@ -194,6 +247,9 @@ def main():
         return last
 
     def changes(clean, i, j):
+        if strategy:
+            body, marker = workload(j, edit(i, j))
+            return sources(clean, body)[0], marker
         marker = f"scorpio-{j:02d}-r{edit(i, j):02d}"
         old = "    rustc_driver::main()"
         assert clean.count(old) == 1
@@ -206,6 +262,20 @@ def main():
 
     def buildfile(units):
         members = {str(j): labels[j] + ".json" for j in range(16)}
+        if split:
+            return (
+                'load("//:scorpio_boundary.bzl","scorpio_boundary_group")\nscorpio_boundary_group(name="wt",units='
+                + repr(units)
+                + ",library="
+                + repr(lib.name)
+                + ',driver_runner="observe_stage1.py",members='
+                + repr(members)
+                + ",mode="
+                + repr(strategy)
+                + ",packed="
+                + repr(packed)
+                + ")\n"
+            )
         if arm == "old":
             return (
                 'load("//:scorpio_action.bzl","scorpio_rustc_group")\nscorpio_rustc_group(name="wt",members='
@@ -262,6 +332,7 @@ def main():
             return clean, content, marker
 
         os.sync()
+        resources = activity(cg)
         disk = stats()
         start = mono()
         if i == 1 and arm == "new" and os.environ.get("SCORPIO_LINK_SCRATCH") == "yes":
@@ -291,14 +362,43 @@ def main():
         if not (cell / "BUCK").exists() or (cell / "BUCK").read_text() != rule:
             (cell / "BUCK").write_text(rule)
         if arm == "new":
+            driver_plan = dict(
+                recipe=recipe, cache=str(cache), scope=scope, platform=platform, root=nodes[-1][1]
+            )
+            if packed:
+                driver_plan.update(instrument=True, zstd_sha256=codec_sha)
+            save(cell / "driver.json", driver_plan)
+        if split:
+            common = dict(
+                clean=clean,
+                mode=strategy,
+                scope=scope,
+                cache=str(cache),
+                platform=platform,
+                instrument=True,
+                env=dict(recipe["env"], **recipe["leaf_env"]),
+                compile=dict(
+                    rustc=args[0], sysroot=args[args.index("--sysroot") + 1], target=host
+                ),
+            )
+            needed = [
+                "libLLVM.so.22.1",
+                "libstdc++.so.6",
+                "libgcc_s.so.1",
+                "libc.so.6",
+                "ld-linux-x86-64.so.2",
+            ]
             save(
-                cell / "driver.json",
+                cell / "public.json",
                 dict(
-                    recipe=recipe,
-                    cache=str(cache),
-                    scope=scope,
-                    platform=platform,
+                    common,
+                    argv=args,
+                    src=str(src),
                     root=nodes[-1][1],
+                    members=labels,
+                    runtime_lib=runtime_lib,
+                    needed=needed,
+                    **(dict(zstd_sha256=codec_sha) if packed else {}),
                 ),
             )
         for j, name in enumerate(labels):
@@ -308,7 +408,12 @@ def main():
                 "incremental=" + str(work / "inc" / str(j)) if a.startswith("incremental=") else a
                 for a in args
             ]
-            if arm == "old":
+            if split:
+                body, _ = workload(j, edit(i, j))
+                plan = dict(common, body=body, source=content, member=name, expected=marker)
+                if strategy == "audit":
+                    plan["oracle_step"] = i
+            elif arm == "old":
                 plan = dict(
                     version=1,
                     recipe=dict(recipe, argv=argv),
@@ -378,22 +483,34 @@ def main():
             )
             return rec, p, e, dll
 
-        ready = across(extract)
+        from contextlib import nullcontext
 
-        def verify(j):
-            rec, p, e, dll = ready[j]
-            assert (wts[j] / leaf).read_text() == leaves[j][1]
-            assert (
-                sp.check_output([p, "--scorpio-workspace"], cwd=wts[j], env=e)
-                == leaves[j][2].encode()
-            )
-            assert sp.check_output([p, "--version"], cwd=wts[j], env=e).startswith(
-                b"rustc 1.98.0-dev"
-            )
-            (wts[j] / leaf).write_text(clean)
-            return rec
+        if packed:
+            with zipfile.ZipFile(outputs[labels[0]]) as z:
+                (item,) = json.loads(z.read("manifest.json"))
+                dep = item["dependency"]
+            pin = transport.resident(driver_plan, dll0, dep)
+        else:
+            pin = nullcontext()
+        with pin as raw:
+            if packed:
+                dll0 = raw
+            ready = across(extract)
 
-        receipts = across(verify)
+            def verify(j):
+                rec, p, e, dll = ready[j]
+                assert (wts[j] / leaf).read_text() == leaves[j][1]
+                assert (
+                    sp.check_output([p, "--scorpio-workspace"], cwd=wts[j], env=e)
+                    == leaves[j][2].encode()
+                )
+                assert sp.check_output([p, "--version"], cwd=wts[j], env=e).startswith(
+                    b"rustc 1.98.0-dev"
+                )
+                (wts[j] / leaf).write_text(clean)
+                return rec
+
+            receipts = across(verify)
         copies = [x[1] for x in ready]
         assert len({p.stat().st_ino for p in copies}) == 16 and all(
             p.stat().st_nlink == 1 for p in copies
@@ -403,11 +520,13 @@ def main():
         checked = mono()
         os.sync()
         end = mono()
+        delta = difference(activity(cg), resources)
         io = [x - y for x, y in zip(stats(), disk)]
         items = [f for f in logs.iterdir() if before.get(f) != f.stat().st_mtime_ns]
         dirty = []
         fresh = []
         executed = []
+        events = []
         for f in items:
             for line in f.read_bytes().splitlines():
                 if not line.startswith(b"{"):
@@ -415,10 +534,18 @@ def main():
                 e = json.loads(line)
                 if "runner" in e:
                     executed.append(e["runner"])
+                if "event" in e:
+                    events.append(e)
                 if e.get("reason") == "compiler-artifact":
                     (fresh if e["fresh"] else dirty).append(e["target"]["name"])
         key = receipts[0]["dependency"]["sha256"]
         result = dict(
+            schedule=schedule,
+            packed_size=dep["packed_size"] if packed else None,
+            activity=delta,
+            strategy=strategy,
+            events=events,
+            private_inputs=[sha(leaf[1].encode()) for leaf in leaves],
             checks=[r.get("driver_check") for r in receipts],
             arm=arm,
             executed=executed,
