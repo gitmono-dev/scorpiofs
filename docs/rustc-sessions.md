@@ -621,3 +621,31 @@ The optional leaf receipt field `commit_rows` counts rows committed by this
 writer. For admitted results, zero means another process committed the row.
 Hits and private outputs do not issue new transactions. Count nonzero
 receipts to measure publishing transactions, independently of block writes.
+
+### Buck2 fan-out for equivalent Rust plans
+
+```python
+load("//:scorpio_action.bzl", "scorpio_rustc_group")
+
+scorpio_rustc_group(
+    name = "stage1",
+    members = {
+        "base": "common.json",
+        "fork": "common.json",
+        "private": "private.json",
+    },
+    stage1_driver = True,
+)
+```
+
+Build `//:stage1-base //:stage1-fork //:stage1-private` together. Within this
+group only targets naming the same plan file share a Buck2 session. Give
+different private edits distinct plans and writable views. A separate
+plan path starts a separate session even when its initial bytes match.
+
+The controller must verify one canonical view and pin all inputs, tools,
+environment and checks for a shared plan. Change the plan or platform pin
+when an input changes. Keep separate trust domains in separate configurations.
+Buck2 can link or deduplicate archives. Read them as immutable and extract
+private executables to fresh files outside buck-out. Verify their receipt
+digests before execution. See the [continuous Git benchmark](plan/stage1-chain.zh-CN.md).

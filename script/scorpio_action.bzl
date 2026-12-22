@@ -127,3 +127,35 @@ def scorpio_rustc_session(name, plan, runner = "rustc_batch.py", modules = ["cra
         scope = read_root_config("scorpio", "scope", ""),
         platform = read_root_config("scorpio", "platform", ""),
     )
+
+def _workspace_impl(ctx):
+    # Buck may deduplicate or symlink identical artifacts. These are immutable
+    # build inputs. Extract private executables outside buck-out before use.
+    out = ctx.actions.copy_file("workspace.zip", ctx.attrs.session)
+    return [DefaultInfo(default_output = out)]
+
+_workspace_result = rule(
+    impl = _workspace_impl,
+    attrs = {"session": attrs.source()},
+)
+
+def scorpio_rustc_group(name, members, **kwargs):
+    """Opt-in fan-out for identical, trusted, read-only canonical build views.
+
+    members maps workspace names to complete plan source paths in this
+    package. Use different paths for private edits, different producer views
+    or checks. Only plans explicitly shared by path share a session. All
+    participants must share the same trust scope, platform and toolchain.
+    """
+    if not members:
+        fail("expected at least one Rust workspace")
+    sessions = {}
+    for member in sorted(members.keys()):
+        plan = members[member]
+        if type(plan) != "string" or not plan or not member:
+            fail("expected workspace names and plan paths")
+        if plan not in sessions:
+            target = name + "__session_" + str(len(sessions))
+            scorpio_rustc_session(name = target, plan = plan, **kwargs)
+            sessions[plan] = ":" + target
+        _workspace_result(name = name + "-" + member, session = sessions[plan])
