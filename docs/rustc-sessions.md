@@ -343,6 +343,27 @@ file. It never rewrites a Cargo hard link. Set the boolean to false for a seed
 that retains driver debug information. The local tests and stage1 comparison
 are documented in [the experiment report](plan/stage1-driver.zh-CN.md).
 
+### Replay private executables within a batch
+
+An ordered session can include `"local_replay": true` at the top level of
+the version 1 plan. The default is off. This option matters when adaptive
+admission has kept an executable private after a streak of different edits.
+The session indexes at most eight verified private results by the full
+leaf action key. It uses paths already owned by the batch. The scratch
+directory and index expire together.
+
+Every request still validates tools and public inputs, acquires a verified
+library under the normal lease, and computes the leaf key from the plan,
+scope, dependency key and digest, and current source bytes. On a local
+match, the session copies the earlier output to a fresh file, checks the
+digest before renaming it, and runs the requested executable check. The
+receipt reports `replayed` and no database commit. No writable file is
+shared with another workspace. Normal shared hits still reach the shared
+cache so its admission history keeps working across remounts.
+
+See the [commit replay benchmark](plan/stage1-history.zh-CN.md) for the
+pinned corpus, the two recheck frequencies and order-balanced trials.
+
 ## Reclaim idle tmpfs libraries between edits
 
 For a local pool whose participants use the lease-aware runner, add

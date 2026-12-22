@@ -451,6 +451,7 @@ class RustcSession:
         self.env, self.leaf_env = dict(env), dict(env, **leaf_env)
         self.adaptive = adaptive
         self.small = None
+        self._private_outputs = {}
         self.tools = [Path(x[0]) for x in (self.producer, self.argv)]
         self.strip_debug = strip_debug
         if strip_debug:
@@ -478,6 +479,21 @@ class RustcSession:
 
     def check_tools(self):
         return [action.digest(p.resolve(strict=True)) for p in self.tools]
+
+    def remember_private(self, path, receipt):
+        """Index verified executables only while an ordered batch owns its scratch files."""
+        leaf = receipt["leaf"]
+        # Shared hits must still inform adaptive admission. Intercepting
+        # those requests can suppress publication and lose a later revert
+        # after the batch ends. Index only results kept entirely private.
+        if leaf["status"] != "private":
+            return
+        # Keep paths, never executable bytes or a shared cache entry. Bounded
+        # even if a controller streams a very long edit sequence.
+        recent = self._private_outputs
+        if len(recent) >= 8:
+            recent.pop(next(iter(recent)))
+        recent[leaf["key"]] = path, leaf["sha256"]
 
     def build(self, common, leaf, dest, *, on_dependency=None):
         if (common.keys() != self.common.keys() or os.path.lexists(dest)
@@ -530,8 +546,11 @@ class RustcSession:
             info["incremental"] = incremental
         if on_dependency:
             on_dependency(lib, info)
-        self.leaf.write_bytes(leaf)
+        if self.leaf.read_bytes() != leaf:
+            self.leaf.write_bytes(leaf)
         leaf_sha = action.digest(self.leaf)
+        if leaf_sha != hashlib.sha256(leaf).hexdigest():
+            raise ValueError("private input changed")
         key = action.key(["scorpio-leaf-v1", self.store.context, self.plan, info["key"],
                           info["sha256"], leaf_sha])
         with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
@@ -553,7 +572,14 @@ class RustcSession:
             root = self.store.root
             if self.small is not None:
                 self.small.commit_rows = 0
-            if self.adaptive:
+            previous = self._private_outputs.get(key)
+            if previous is not None and previous[0].parent == dest.parent:
+                # The normal tool, input and public-library checks above also
+                # apply to repeats and reverts. Verify the copy before rename.
+                path, sha = previous
+                action.copy_out(path, dest, sha, 0o755)
+                status, wait = "replayed", 0
+            elif self.adaptive:
                 status, sha, wait = action.adaptive(root, key, self.plan, dest, compile_leaf,
                                                     small=self.small)
             else:

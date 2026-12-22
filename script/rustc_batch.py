@@ -55,6 +55,9 @@ def run(plan, store, output, adaptive, before=None, after=None):
     """Export each executable and its dependency receipt after a verified run."""
     if plan["version"] != 1 or not plan["edits"] or os.path.lexists(output):
         raise ValueError("expected a version 1 plan, nonempty edits and fresh output")
+    replay = plan.get("local_replay", False)
+    if type(replay) is not bool:
+        raise ValueError("local_replay must be a boolean")
     recipe = dict(plan["recipe"])
     src = Path(recipe.pop("src"))
     out = Path(recipe.pop("out"))
@@ -90,6 +93,8 @@ def run(plan, store, output, adaptive, before=None, after=None):
                     if hashlib.file_digest(f, "sha256").hexdigest() != receipt["leaf"]["sha256"]:
                         raise ValueError("executable changed after validation")
                 z.write(exe, f"bin/{i}")
+                if replay:
+                    session.remember_private(exe, receipt)
                 manifest.append(receipt)
                 if after:
                     after(i, exe, lib, receipt, result)

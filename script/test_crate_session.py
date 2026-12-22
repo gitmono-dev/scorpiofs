@@ -89,6 +89,71 @@ class StoreTests(unittest.TestCase):
         raise RuntimeError("build failed")
 
     @unittest.skipUnless(shutil.which("rustc"), "requires rustc")
+    def test_local_replay_private_only_and_revert(self):
+        source, out = self.root / "src", self.root / "build"
+        source.mkdir()
+        out.mkdir()
+        (source / "lib.rs").touch()
+        (source / "main.rs").write_text("fn main() {}")
+        lib = out / "libshared.rlib"
+        lib.touch()
+        rustc = shutil.which("rustc")
+        recipe = dict(src=str(source), out=str(out), common_files=["lib.rs"],
+                      producer=[rustc, "--crate-type=rlib", "--crate-name", "shared",
+                                "lib.rs", "--out-dir", str(out)],
+                      library=lib.name, leaf="main.rs", binary="app",
+                      argv=[rustc, "--crate-name", "app", "main.rs", "--extern",
+                            "shared=" + str(lib), "--out-dir", str(out)],
+                      env={k: os.environ[k] for k in ("PATH", "HOME")}, leaf_env={})
+
+        def edit(version, marker):
+            return dict(common={"lib.rs": "pub fn f()->u8{" + str(version) + "}"},
+                        leaf='extern crate shared; fn main(){println!("{}-' +
+                             marker + '",shared::f());}',
+                        check=dict(args=[], stdout_prefix=f"{version}-{marker}\n", stderr=""))
+
+        plan = dict(version=1, recipe=recipe, local_replay=True, runtime_lib=str(out),
+                    edits=[edit(1, "a"), edit(1, "a"), edit(1, "b"),
+                           edit(1, "a"), edit(2, "a")])
+        store = self.store()
+
+        def check(index, path, library, receipt, result):
+            snapshots.append((path.stat().st_ino, receipt["leaf"]))
+
+        snapshots = []
+        with patch.object(build_action, "_PRIVATE_AFTER", 0):
+            rustc_batch.run(plan, store, self.root / "edits.zip", True, after=check)
+        self.assertEqual(len(set(i for i, _ in snapshots)), len(plan["edits"]))
+        leaves = [r for _, r in snapshots]
+        self.assertEqual([x["status"] for x in leaves],
+                         ["private", "replayed", "private", "replayed", "private"])
+        self.assertEqual(len({x["key"] for x in leaves}), 3)
+        self.assertEqual(len({x["sha256"] for x in leaves}), 3)
+
+        def corrupt(index, path, *args):
+            if not index:
+                path.write_bytes(b"corrupt")
+
+        bad = self.root / "corrupted.zip"
+        with patch.object(build_action, "_PRIVATE_AFTER", 0):
+            with self.assertRaisesRegex(ValueError, "verification"):
+                rustc_batch.run(plan, store, bad, True, after=corrupt)
+        self.assertFalse(bad.exists())
+
+        # A shared hit must still reset the admission history. Skipping the
+        # lookup changes the decision for the *next* distinct private edit.
+        snapshots.clear()
+        with patch.object(build_action, "_PRIVATE_AFTER", 1):
+            rustc_batch.run(plan, self.store("sibling"), self.root / "shared.zip",
+                            True, after=check)
+        self.assertEqual([r["status"] for _, r in snapshots][:3], ["executed", "hit", "executed"])
+
+    def test_replay_setting_is_boolean(self):
+        with self.assertRaisesRegex(ValueError, "local_replay"):
+            rustc_batch.run(dict(version=1, edits=[{}], local_replay="false"),
+                            self.store(), self.root / "invalid.zip", True)
+
+    @unittest.skipUnless(shutil.which("rustc"), "requires rustc")
     def test_real_rlib_private_edits_and_changed_dependency(self):
         source = self.root / "project"
         out = self.root / "out"
