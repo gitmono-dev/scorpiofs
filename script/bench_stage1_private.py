@@ -83,14 +83,20 @@ def main():
             "Run from a disposable, prepared VM lab: bench_stage1_private.py {old|new} LABEL FIRST LAST"
         )
     strategy = os.environ.get("SCORPIO_BOUNDARY", "")
-    assert strategy in ("", "stock", "direct", "project", "audit")
+    assisted = strategy in ("adaptive", "proof", "exact", "cells")
+    mode = ("audit" if strategy == "proof" else "project") if assisted else strategy
+    assert assisted or strategy in ("", "stock", "direct", "project", "audit")
+    if assisted:
+        from stage1_admission import Admission
+
+        admission = Admission()
     packed = os.environ.get("SCORPIO_PACKED_DRIVER", "no")
     if packed not in ("yes", "no") or (packed == "yes" and strategy != "project"):
         raise ValueError("only a projected link can opt into a packed driver")
     packed = packed == "yes"
     if packed:
         import stage1_packed as transport
-    split = strategy in ("direct", "project", "audit")
+    split = mode in ("direct", "project", "audit")
     if strategy:
         from stage1_hook import workload, sources
     stage = read("stage.json")
@@ -121,9 +127,9 @@ def main():
         assert not (p / ".scorpio-compiler-tree").is_symlink()
         git(p, "diff", "--quiet", "HEAD")
     order = resolve(read(root / "units.json"), src)
-    cg = P("/sys/fs/cgroup") / P("/proc/self/cgroup").read_text().strip().split("::")[-1].lstrip(
-        "/"
-    )
+    cg = P("/sys/fs/cgroup") / P("/proc/self/cgroup").read_text().strip().split("::")[
+        -1
+    ].lstrip("/")
     arm, label, a, b = sys.argv[1:]
     assert not strategy or arm == "new"
     assert arm in ("old", "new") and re.fullmatch("[a-zA-Z0-9]+", label)
@@ -178,6 +184,15 @@ def main():
     )
     labels = ["wt-" + str(i) for i in range(16)]
 
+    if assisted and int(a) > 0:
+        # Never fit on the next edit. Carry successful previous observations
+        # across the independent Buck2 warm-up call.
+        for previous in range(int(a)):
+            row = read(work / f"{previous}.json")
+            assert row["strategy"] == strategy and row["commit"] == history[previous]
+            for event in row["events"]:
+                if event["event"] == "screen":
+                    admission.update(event)
     if int(a) == 0:
         work.mkdir(mode=0o700)
         cache.mkdir(mode=0o700)
@@ -204,6 +219,9 @@ def main():
                 shutil.copyfile(repo / "script" / f, cell / f)
         if packed:
             shutil.copyfile(repo / "script/stage1_packed.py", cell / "stage1_packed.py")
+        if assisted:
+            for f in ("rustc_cohort.py", "rustc_layout.py", "rustc_typed.py"):
+                shutil.copyfile(repo / "script" / f, cell / f)
         if split:
             for f in [
                 "rustc_boundary.py",
@@ -271,7 +289,9 @@ def main():
                 + ',driver_runner="observe_stage1.py",members='
                 + repr(members)
                 + ",mode="
-                + repr(strategy)
+                + repr(mode)
+                + ",cohort="
+                + repr(assisted)
                 + ",packed="
                 + repr(packed)
                 + ")\n"
@@ -310,6 +330,13 @@ def main():
 
     threading.Thread(target=sample, daemon=True).start()
     hot = []
+    index = None
+    window = None
+    window_mib = (
+        int(os.environ.get("SCORPIO_QUERY_WINDOW_MIB", "1536")) if strategy == "adaptive" else 0
+    )
+    if window_mib and (int(a) not in (0, 1) or int(a) == 0 and int(b) != 0):
+        raise ValueError("must split warm-up from an isolated replay")
     for i in range(int(a), int(b) + 1):
         samples.clear()
         rev = history[i]
@@ -344,6 +371,21 @@ def main():
 
             inc = P(env["CARGO_TARGET_DIR"]) / host / "release/incremental"
             hot = stage(inc, order, work, int(os.environ["SCORPIO_HOT_MIB"]))
+        placement = {}
+        if assisted and i:
+            from rustc_frontier import Frontier
+
+            if index is None:
+                inc = P(env["CARGO_TARGET_DIR"]) / host / "release/incremental"
+                index = Frontier(src, lib, read(root / "units.json"), order, inc, env)
+                save(work / "frontier.json", index.summary)
+                if window_mib:
+                    from stage1_window import Window
+
+                    window = Window(inc, work, window_mib, os.environ.get("SCORPIO_PARENT_MNT"))
+            index.begin(changed)
+            if window is not None:
+                placement = window.begin(index)
         git(src, "checkout", "-q", "--detach", rev)
         assert git(src, "write-tree") == t
         git(src, "diff-files", "--quiet", "--ignore-submodules=all")
@@ -363,7 +405,11 @@ def main():
             (cell / "BUCK").write_text(rule)
         if arm == "new":
             driver_plan = dict(
-                recipe=recipe, cache=str(cache), scope=scope, platform=platform, root=nodes[-1][1]
+                recipe=recipe,
+                cache=str(cache),
+                scope=scope,
+                platform=platform,
+                root=nodes[-1][1],
             )
             if packed:
                 driver_plan.update(instrument=True, zstd_sha256=codec_sha)
@@ -371,7 +417,7 @@ def main():
         if split:
             common = dict(
                 clean=clean,
-                mode=strategy,
+                mode=mode,
                 scope=scope,
                 cache=str(cache),
                 platform=platform,
@@ -381,6 +427,9 @@ def main():
                     rustc=args[0], sysroot=args[args.index("--sysroot") + 1], target=host
                 ),
             )
+            if assisted:
+                common["family_policy"] = strategy
+                save(cell / "admission.json", admission.decision())
             needed = [
                 "libLLVM.so.22.1",
                 "libstdc++.so.6",
@@ -405,13 +454,15 @@ def main():
             _, content, marker = leaves[j]
             check = dict(args=["--scorpio-workspace"], stdout_prefix=marker, stderr="")
             argv = [
-                "incremental=" + str(work / "inc" / str(j)) if a.startswith("incremental=") else a
+                "incremental=" + str(work / "inc" / str(j))
+                if a.startswith("incremental=")
+                else a
                 for a in args
             ]
             if split:
                 body, _ = workload(j, edit(i, j))
                 plan = dict(common, body=body, source=content, member=name, expected=marker)
-                if strategy == "audit":
+                if mode == "audit":
                     plan["oracle_step"] = i
             elif arm == "old":
                 plan = dict(
@@ -517,11 +568,7 @@ def main():
         )
         assert len({r["leaf"]["sha256"] for r in receipts}) == 16
         assert len({r["dependency"]["sha256"] for r in receipts}) == 1
-        checked = mono()
-        os.sync()
-        end = mono()
-        delta = difference(activity(cg), resources)
-        io = [x - y for x, y in zip(stats(), disk)]
+        validated = mono()
         items = [f for f in logs.iterdir() if before.get(f) != f.stat().st_mtime_ns]
         dirty = []
         fresh = []
@@ -538,12 +585,33 @@ def main():
                     events.append(e)
                 if e.get("reason") == "compiler-artifact":
                     (fresh if e["fresh"] else dirty).append(e["target"]["name"])
+        ruling = None
+        if assisted:
+            screens = [e for e in events if e["event"] == "screen"]
+            if len(screens) > 1:
+                raise ValueError("multiple compiler screens")
+            if screens:
+                ruling = admission.update(screens[0])
+        observation = None
+        if index is not None:
+            observation = index.finish(dirty, fresh, "driver" in executed)
+            if window is not None:
+                window.end(placement, dirty, i == int(b))
+        checked = mono() if assisted else validated
+        os.sync()
+        end = mono()
+        delta = difference(activity(cg), resources)
+        io = [x - y for x, y in zip(stats(), disk)]
         key = receipts[0]["dependency"]["sha256"]
         result = dict(
             schedule=schedule,
             packed_size=dep["packed_size"] if packed else None,
             activity=delta,
             strategy=strategy,
+            ruling=ruling,
+            forecast=observation,
+            placement=placement,
+            post_s=checked - validated,
             events=events,
             private_inputs=[sha(leaf[1].encode()) for leaf in leaves],
             checks=[r.get("driver_check") for r in receipts],

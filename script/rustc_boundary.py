@@ -70,6 +70,7 @@ def input_digest(plan):
     return ac.key(
         [
             ABI_VERSION,
+            *([plan["family_policy"]] if "family_policy" in plan else []),
             *[
                 plan[k]
                 for k in ("member", "scope", "platform", "env", "compile", "mode", "source")
@@ -86,6 +87,10 @@ def private_plan(plan):
 
 def private(plan, work, output):
     code = private_plan(plan)
+    return compile_code(plan, work, output, code)
+
+
+def compile_code(plan, work, output, code):
     cfg = plan["compile"]
     rustc = Path(cfg["rustc"])
     args = [
@@ -167,7 +172,7 @@ def bridge(plan, work, driver, receipt, output):
     return dict(status="executed", bridge=ac.digest(output))
 
 
-def link(plan, work, contract, obj, output, driver=None):
+def link(plan, work, contract, obj, output, driver=None, *, literals=None, family=None):
     bundle = read(contract)
     need(
         bundle["abi"] == ABI_VERSION and plan["platform"] == bundle["platform"],
@@ -182,13 +187,26 @@ def link(plan, work, contract, obj, output, driver=None):
     private = work / "private.o"
     shutil.copyfile(obj, private)
     env = plan["env"]
-    names = imports([*objects, private], env)
+    pieces = [*objects, private]
+    if literals is not None:
+        from rustc_layout import companion
+
+        need(
+            family and plan["family_policy"] in ("adaptive", "proof", "cells"),
+            "missing typed family",
+        )
+        data = literals if driver is not None else bytes(len(literals))
+        pieces.append(companion(work, data, env))
+    names = imports(pieces, env)
     mode = plan["mode"]
     need((mode == "project") == (driver is None), "wrong binding mode")
     provider_key = "demand" if driver is None else ac.digest(driver.resolve(strict=True))
     tools = ["/usr/bin/cc", "/usr/bin/strip", "/usr/bin/as", "/usr/bin/ld", "/usr/bin/nm"]
     pins = [ac.digest(Path(tool).resolve(strict=True)) for tool in tools]
     identity = [bundle, names, ac.digest(private), provider_key, env, pins]
+
+    if literals is not None:
+        identity += ["isolated-literals-v1", family, len(literals), sha(data)]
 
     def build():
         lib = driver.absolute() if driver else interface(work, bundle["soname"], names, env)
@@ -200,12 +218,17 @@ def link(plan, work, contract, obj, output, driver=None):
             **{"$obj" + str(i): p for i, p in enumerate(objects)},
         }
         cmd = [parts.get(k, k) for k in bundle["argv"]]
+        if literals is not None:
+            # No build ID over a template. The receipt hashes each complete result.
+            cmd.insert(cmd.index(private) + 1, pieces[-1])
+            cmd.append("-Wl,--build-id=none")
         sp.run([tools[0], *cmd], cwd=work, check=True, env=env)
         sp.run([tools[1], "--strip-debug", binary], env=env, check=True)
         return binary
 
     program = work / "linked"
-    status, key, blob = entry(plan, "linked", identity, program, work, build)
+    cache_plan = plan if family is None else dict(plan, member=["family", family])
+    status, key, blob = entry(cache_plan, "linked", identity, program, work, build)
     need(
         pins == [ac.digest(Path(tool).resolve(strict=True)) for tool in tools],
         "link tool changed",
@@ -219,7 +242,17 @@ def link(plan, work, contract, obj, output, driver=None):
         source=sha(plan["source"].encode()),
         leaf=dict(key=key, sha256=blob, status=status),
     )
-    stable_zip(output, rec, program.read_bytes())
+    image = program.read_bytes()
+    if literals is not None:
+        from rustc_layout import bind
+
+        image = bind(image, literals, expected=data)
+        rec["family"] = family
+        rec["literal_sha"] = sha(literals)
+        rec["basis"] = key
+        rec["leaf"]["key"] = ac.key([key, rec["request"], sha(literals)])
+        rec["leaf"]["sha256"] = sha(image)
+    stable_zip(output, rec, image)
     return dict(status=status, imports=len(names), key=key)
 
 
@@ -255,6 +288,7 @@ def activate(plan, work, driver, receipt, contract, inputs):
             and item["scope"] == plan["scope"]
             and item["platform"] == plan["platform"]
             and item["clean"] == plan["clean"]
+            and item.get("family_policy") == plan.get("family_policy")
             and item["mode"] == plan["mode"]
             and item["compile"] == plan["compile"]
             and item["env"] == plan["env"],
@@ -277,7 +311,9 @@ def activate(plan, work, driver, receipt, contract, inputs):
         p.check(driver.name, demands)
         need(list(p.requires) == plan["needed"], "changed dynamic dependency order")
     env = dict(
-        plan["env"], LD_LIBRARY_PATH=str(lib.parent) + ":" + plan["runtime_lib"], LD_BIND_NOW="1"
+        plan["env"],
+        LD_LIBRARY_PATH=str(lib.parent) + ":" + plan["runtime_lib"],
+        LD_BIND_NOW="1",
     )
 
     def verify(job):
