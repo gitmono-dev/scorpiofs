@@ -20,8 +20,14 @@ Stage1Driver = provider(fields = ["lib", "receipt", "key"])
 
 def _driver_impl(ctx):
     key = ctx.attrs.root[_Unit].key
-    lib = ctx.actions.declare_output(ctx.attrs.library)
-    receipt = ctx.actions.declare_output("driver.json")
+    # Opt-in for a private, disposable Buck2 isolation directory. The receipt
+    # and library still flow as declared inputs and each action is local.
+    if ctx.attrs.live:
+        lib = ctx.actions.declare_output(ctx.attrs.library, has_content_based_path = False)
+        receipt = ctx.actions.declare_output("driver.json", has_content_based_path = False)
+    else:
+        lib = ctx.actions.declare_output(ctx.attrs.library)
+        receipt = ctx.actions.declare_output("driver.json")
     cmd = cmd_args("/usr/bin/python3", "-I", "-B", ctx.attrs.runner, "driver",
                    ctx.attrs.plan, key, lib.as_output(), receipt.as_output())
     cmd.add(cmd_args(hidden = ctx.attrs.modules))
@@ -29,6 +35,7 @@ def _driver_impl(ctx):
     return [DefaultInfo(default_output = lib), Stage1Driver(lib = lib, receipt = receipt, key = key)]
 
 _driver = rule(impl = _driver_impl, attrs = {
+    "live": attrs.bool(default = False),
     "root": attrs.dep(providers = [_Unit]),
     "library": attrs.string(),
     "runner": attrs.source(),
@@ -56,7 +63,7 @@ _leaf = rule(impl = _leaf_impl, attrs = {
     "platform": attrs.string(),
 })
 
-def scorpio_stage1_graph(name, units, library, members, plan = "driver.json", runner = "stage1_action.py"):
+def scorpio_stage1_graph(name, units, library, members, plan = "driver.json", runner = "stage1_action.py", live = False):
     """One trusted graph per configuration. Keep all private plans separate."""
     keys = {}
     nodes = {}
@@ -70,7 +77,7 @@ def scorpio_stage1_graph(name, units, library, members, plan = "driver.json", ru
         nodes[i] = ":" + node
     modules = ["build_action.py", "crate_session.py", "crate_chunks.py", "stage1_driver.py", "stage1_action.py"]
     driver = name + "__driver"
-    _driver(name = driver, root = nodes[units[-1][0]], library = library,
+    _driver(name = driver, root = nodes[units[-1][0]], library = library, live = live,
             runner = runner, plan = plan, modules = modules)
     for member, source in members.items():
         _leaf(name = name + "-" + member, driver = ":" + driver, plan = source,

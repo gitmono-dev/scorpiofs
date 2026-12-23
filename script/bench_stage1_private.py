@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline stage1 compiler replay. Use only in an isolated benchmark VM."""
 
+from contextlib import ExitStack, nullcontext
 import hashlib
 import shutil
 from stage1_units import graph_inputs, resolve
@@ -75,6 +76,11 @@ def across(f):
 
 
 def main():
+    with ExitStack() as lifetime:
+        measure(lifetime)
+
+
+def measure(lifetime):
     if not __debug__:
         raise SystemExit("Keep assertions enabled for the replay verifier")
     root = P.cwd().resolve()
@@ -292,6 +298,7 @@ def main():
                 + repr(mode)
                 + ",cohort="
                 + repr(assisted)
+                + (",live=True" if live_mib else "")
                 + ",packed="
                 + repr(packed)
                 + ")\n"
@@ -314,7 +321,7 @@ def main():
 
     def cleanup():
         sp.run(
-            [root / "buck2", "--isolation-dir", "privategraph", "kill"],
+            [root / "buck2", "--isolation-dir", isolation, "kill"],
             cwd=cell,
             stdout=sp.DEVNULL,
             stderr=sp.DEVNULL,
@@ -337,6 +344,16 @@ def main():
     )
     if window_mib and (int(a) not in (0, 1) or int(a) == 0 and int(b) != 0):
         raise ValueError("must split warm-up from an isolated replay")
+    live_mib = int(os.environ.get("SCORPIO_LIVE_DRIVER_MIB", "0")) if int(a) > 0 else 0
+    isolation = "privategraph"
+    live = None
+    if live_mib:
+        if strategy != "adaptive" or (int(a), int(b)) != (1, 20):
+            raise ValueError("live driver requires an exclusive, complete adaptive batch")
+        from stage1_live_driver import LiveDriver, ISOLATION
+        from stage1_observation import Observation
+
+        isolation = ISOLATION
     for i in range(int(a), int(b) + 1):
         samples.clear()
         rev = history[i]
@@ -362,6 +379,10 @@ def main():
         resources = activity(cg)
         disk = stats()
         start = mono()
+        if i == 1 and live_mib:
+            live = LiveDriver(work, live_mib, os.environ.get("SCORPIO_PARENT_MNT"))
+            lifetime.callback(live.close)
+            lifetime.callback(cleanup)
         if i == 1 and arm == "new" and os.environ.get("SCORPIO_LINK_SCRATCH") == "yes":
             from stage1_hot import link_scratch
 
@@ -372,6 +393,7 @@ def main():
             inc = P(env["CARGO_TARGET_DIR"]) / host / "release/incremental"
             hot = stage(inc, order, work, int(os.environ["SCORPIO_HOT_MIB"]))
         placement = {}
+        setup = None
         if assisted and i:
             from rustc_frontier import Frontier
 
@@ -383,14 +405,19 @@ def main():
                     from stage1_window import Window
 
                     window = Window(inc, work, window_mib, os.environ.get("SCORPIO_PARENT_MNT"))
-            index.begin(changed)
-            if window is not None:
-                placement = window.begin(index)
+            if live is not None:
+                setup = live.start(index, changed, window)
+            else:
+                index.begin(changed)
+                if window is not None:
+                    placement = window.begin(index)
         git(src, "checkout", "-q", "--detach", rev)
         assert git(src, "write-tree") == t
         git(src, "diff-files", "--quiet", "--ignore-submodules=all")
         clean = (src / leaf).read_text()
         leaves = across(checkout)
+        if setup is not None:
+            placement = setup.result()
         assert len({item[1] for item in leaves}) == 16 and all(x[0] == clean for x in leaves)
         if i == 0:
             (src / "compiler/rustc_driver/src/lib.rs").touch()
@@ -488,7 +515,7 @@ def main():
         cmd = [
             root / "buck2",
             "--isolation-dir",
-            "privategraph",
+            isolation,
             "build",
             "--show-full-output",
             "-j",
@@ -499,7 +526,8 @@ def main():
             cmd.append("//:wt__driver")
         before = {f: f.stat().st_mtime_ns for f in logs.iterdir()}
         go = mono()
-        with (work / (str(i) + ".err")).open("w") as f:
+        monitor = Observation(logs, index, live.pool) if live is not None else nullcontext()
+        with monitor as watch, (work / (str(i) + ".err")).open("w") as f:
             stdout = sp.check_output(cmd, cwd=cell, text=True, stderr=f)
         built = mono()
         (work / (str(i) + ".out")).write_text(stdout)
@@ -533,8 +561,6 @@ def main():
                 recipe["env"], LD_LIBRARY_PATH=str(dll.absolute().parent) + ":" + runtime_lib
             )
             return rec, p, e, dll
-
-        from contextlib import nullcontext
 
         if packed:
             with zipfile.ZipFile(outputs[labels[0]]) as z:
@@ -594,9 +620,16 @@ def main():
                 ruling = admission.update(screens[0])
         observation = None
         if index is not None:
-            observation = index.finish(dirty, fresh, "driver" in executed)
+            source = watch if watch is not None else index
+            observation = source.finish(dirty, fresh, "driver" in executed)
             if window is not None:
                 window.end(placement, dirty, i == int(b))
+        output_state = None
+        if live is not None:
+            output_state = live.complete(
+                ready[0][3], receipts[0]["dependency"]["sha256"], i == int(b)
+            )
+            output_state["overlapped_ns"] = watch.elapsed
         checked = mono() if assisted else validated
         os.sync()
         end = mono()
@@ -611,6 +644,7 @@ def main():
             ruling=ruling,
             forecast=observation,
             placement=placement,
+            output_state=output_state,
             post_s=checked - validated,
             events=events,
             private_inputs=[sha(leaf[1].encode()) for leaf in leaves],
@@ -655,10 +689,13 @@ def main():
             flush=True,
         )
     dll = ready[0][3]
-    if int(b) == 20:
+    if int(b) == 20 and live is None:
         (work / "driver").mkdir()
         shutil.copyfile(dll, work / "driver" / dll.name)
-    cleanup()
+    if live is not None:
+        lifetime.close()
+    else:
+        cleanup()
     if hot:
         from stage1_hot import restore
 

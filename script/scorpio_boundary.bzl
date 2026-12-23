@@ -71,7 +71,9 @@ _member = rule(impl = _member_impl, attrs = {
     "member": attrs.string(),
 })
 
-def scorpio_boundary_group(name,units,library,members,mode = "project",driver_runner = "stage1_action.py", packed = False, cohort = False):
+def scorpio_boundary_group(name,units,library,members,mode = "project",driver_runner = "stage1_action.py", packed = False, cohort = False, live = False):
+    if live and (not cohort or mode != "project"):
+        fail("live output needs an exclusive projected cohort")
     if cohort and (packed or mode == "direct"):
         fail("invalid compiler-assisted configuration")
     packer = "stage1_packed.py" if packed else None
@@ -81,7 +83,7 @@ def scorpio_boundary_group(name,units,library,members,mode = "project",driver_ru
         library = library + ".zst"
         driver_runner = packer
     scorpio_stage1_graph(name = name, units = units, library = library,
-                         members = {},runner = driver_runner)
+                         members = {},runner = driver_runner, live = live)
     group = name + "__boundary"
     _boundary(name = group, driver = ":" + name + "__driver", members = members,
               mode = mode, runner = "rustc_boundary.py", packer = packer, plan = "public.json",
