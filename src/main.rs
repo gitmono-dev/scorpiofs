@@ -58,6 +58,21 @@ enum Commands {
         #[command(subcommand)]
         action: WorkspaceAction,
     },
+    /// Export a private, non-revocable copy as a kernel-readable Nydus EROFS image.
+    #[cfg(target_os = "linux")]
+    Image {
+        /// Canonical monorepo scope. Every call authorizes online, even when reusing.
+        scope: String,
+        /// Fixed namespace view ID. Omit to resolve latest once.
+        #[arg(long)]
+        view_id: Option<String>,
+        /// Existing absolute directory owned by this user with mode 0700.
+        #[arg(long)]
+        cache_dir: PathBuf,
+        /// Absolute path to a trusted Nydus v3 executable.
+        #[arg(long)]
+        nydus: PathBuf,
+    },
     /// Inspect or validate configuration.
     Config {
         #[command(subcommand)]
@@ -234,6 +249,13 @@ async fn main() {
         Commands::Config { .. } => {
             unreachable!("config init/validate/installer-paths handled before config init")
         }
+        #[cfg(target_os = "linux")]
+        Commands::Image {
+            scope,
+            view_id,
+            cache_dir,
+            nydus,
+        } => cli::nydus::run(scope, view_id, cache_dir, nydus).await,
         Commands::Doctor => doctor::run().await,
         Commands::Completions { .. } => unreachable!("handled before config init"),
     };

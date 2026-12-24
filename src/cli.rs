@@ -15,6 +15,8 @@ use crate::{
     workspace::{WorkspaceConfig, WorkspaceService},
 };
 
+#[cfg(target_os = "linux")]
+pub mod nydus;
 mod observation_sink;
 pub use observation_sink::ObservationFileOptions;
 use observation_sink::ObservationSink;
