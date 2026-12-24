@@ -10,7 +10,7 @@ use std::{
 
 use tokio::sync::Mutex as AsyncMutex;
 
-use super::ContentKey;
+use super::{page_hints::PageHints, ContentKey};
 use crate::snapshot::{
     content::{BudgetClass, ContentBudget, Reservation},
     ContentBudgetLimits, ProvenSnapshotFile, ScopeCache, SnapshotError, SnapshotReader,
@@ -69,6 +69,7 @@ impl Rows {
 
 pub(crate) struct SharedObjects {
     budget: Arc<ContentBudget>,
+    hints: PageHints,
     shards: Box<[AsyncMutex<Option<Rows>>; SHARDS]>,
     _table: Reservation,
 }
@@ -105,6 +106,7 @@ impl SharedObjects {
             .ok()?;
         Some(Arc::new(Self {
             budget,
+            hints: PageHints::default(),
             shards: Box::new(std::array::from_fn(|_| AsyncMutex::new(None))),
             _table: table,
         }))
@@ -113,6 +115,15 @@ impl SharedObjects {
     #[cfg(test)]
     pub(in crate::snapshot) fn with_test_budget(budget: Arc<ContentBudget>) -> Arc<Self> {
         Self::allocate(budget).unwrap()
+    }
+
+    pub(in crate::snapshot) fn hint(&self, digest: &[u8; 32]) -> Option<Vec<u8>> {
+        self.hints.get(digest)
+    }
+
+    pub(in crate::snapshot) fn remember(&self, id: &str, bytes: &[u8]) -> bool {
+        crate::snapshot::frames::parse_digest(id)
+            .is_ok_and(|digest| self.hints.remember(&self.budget, digest, bytes))
     }
 
     /// Called only after this mount's own path validation and a true local

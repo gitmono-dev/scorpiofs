@@ -282,6 +282,52 @@ async fn shared_objects_partition_scope_roots_and_snapshot_ids_even_for_equal_by
 }
 
 #[tokio::test]
+async fn deferred_siblings_share_subdirectory_bytes_without_persisting_private_proofs() {
+    let _guard = LEARNING_FIXTURES.acquire().await.unwrap();
+    let server = Server::new(fixture(0)).await;
+    let temp = tempfile::tempdir().unwrap();
+    let mut views = Vec::new();
+    for n in 0..3 {
+        let reader = server.reader().await;
+        let (store, controls) = managed(&temp, 9330 + n, &reader);
+        let view = Mst2Fuse::from_reader_lazy(reader, Some(store.clone()))
+            .await
+            .unwrap()
+            .with_async_hints(true);
+        views.push((view, store, controls));
+    }
+    assert_eq!(server.fixture.metadata_calls.load(Ordering::SeqCst), 1);
+    let stable = &server.fixture.pages["/stable"];
+    for (view, store, controls) in &views {
+        assert!(nested_file(view).await > 1);
+        assert_eq!(server.fixture.metadata_calls.load(Ordering::SeqCst), 2);
+        assert!(!page_path(store, stable).exists());
+        assert!(page_path(store, &server.fixture.pages["/"]).exists());
+        metadata_only(store, &server.fixture, controls);
+    }
+    // A separate scope directory must fetch its own bytes, even with the
+    // exact same server and verified digest. Single mounts continue learning.
+    let other = tempfile::tempdir().unwrap();
+    let reader = server.reader().await;
+    let (store, _) = managed(&other, 9334, &reader);
+    let next = Mst2Fuse::from_reader_lazy(reader, Some(store.clone()))
+        .await
+        .unwrap();
+    assert!(nested_file(&next).await > 1);
+    assert_eq!(server.fixture.metadata_calls.load(Ordering::SeqCst), 4);
+    assert_eq!(fs::read(page_path(&store, stable)).unwrap(), *stable);
+    drop(views);
+    let reader = server.reader().await;
+    let (store, _) = managed(&temp, 9335, &reader);
+    let next = Mst2Fuse::from_reader_lazy(reader, Some(store.clone()))
+        .await
+        .unwrap();
+    assert!(nested_file(&next).await > 1);
+    assert_eq!(server.fixture.metadata_calls.load(Ordering::SeqCst), 5);
+    assert_eq!(fs::read(page_path(&store, stable)).unwrap(), *stable);
+}
+
+#[tokio::test]
 async fn concurrent_workspaces_share_only_verified_directory_hints() {
     let _fixture = LEARNING_FIXTURES.acquire().await.unwrap();
     let server = Server::new(fixture(0)).await;

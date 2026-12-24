@@ -1,6 +1,7 @@
 //! Fixed-view, domain-local small-file owners for real v3 workspace stores.
 //! The cache shares content bytes, never membership evidence or inode identity.
 
+mod page_hints;
 mod shared;
 pub(crate) use shared::SharedObjects;
 

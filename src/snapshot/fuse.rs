@@ -804,6 +804,13 @@ impl Mst2Fuse {
         // Fetch only this directory's radix dependencies. Hashes alone do
         // not certify namespace absence: the complete canonical partition
         // and every child's actual count are proved before publishing nodes.
+        // Best-effort subdirectory learning can stay in volatile storage
+        // when multiple lazy views share a fixed authorized root. Root
+        // discovery, ordinary single mounts and durable pins are unchanged.
+        let hints = self
+            .shared_objects
+            .as_ref()
+            .filter(|pool| self.async_hints && !path.is_empty() && Arc::strong_count(pool) > 1);
         let mut proof_pages = BTreeMap::new();
         let mut wire_page_ids = HashSet::new();
         let mut directory_miss = None;
@@ -838,7 +845,16 @@ impl Mst2Fuse {
             for item in items {
                 let expected = item.expected_digest.as_ref().expect("fixed page digest");
                 if let Some(cache) = &self.scope_pages {
-                    let mut cached = cache.read_page_verified_bounded(expected)?;
+                    // Preserve error semantics of actual disk reads. Both
+                    // sources must still pass full path and canonical checks.
+                    let probe = || -> std::result::Result<_, SnapshotError> {
+                        let disk = cache.read_page_verified_bounded(expected)?;
+                        if let (None, Some(pool)) = (&disk, hints) {
+                            return Ok(pool.hint(&crate::snapshot::frames::parse_digest(expected)?));
+                        }
+                        Ok(disk)
+                    };
+                    let mut cached = probe()?;
                     if cached.is_none() && item.route.is_empty() {
                         (directory_miss, shared_pages) =
                             super::directory_miss::DirectoryMiss::join(
@@ -849,7 +865,7 @@ impl Mst2Fuse {
                         reader.ensure_lease().await?;
                         // A writer may have finished just before registration.
                         // Never use another workspace's decoded tree or lease.
-                        cached = cache.read_page_verified_bounded(expected)?;
+                        cached = probe()?;
                     }
                     // Shared bytes take the same digest, route, canonical
                     // partition and fixed-root checks as network responses.
@@ -954,10 +970,14 @@ impl Mst2Fuse {
         // hints. Move wire payloads into their actual blocking IO owner;
         // cancellation cannot release its store, fence or write admission.
         if let (Some(cache), Some(store)) = (&self.scope_pages, &self.store) {
-            let learned = proof_pages
+            let mut learned = proof_pages
                 .into_iter()
                 .filter(|(id, _)| wire_page_ids.contains(id))
                 .collect::<BTreeMap<_, _>>();
+            if let Some(pool) = hints.filter(|_| !learned.is_empty()) {
+                reader.ensure_lease().await?;
+                learned.retain(|id, bytes| !pool.remember(id, bytes));
+            }
             if !learned.is_empty() {
                 reader.ensure_lease().await?;
                 match (admit_page_learning(reader, learned), directory_miss.take()) {

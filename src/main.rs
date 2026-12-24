@@ -40,7 +40,7 @@ enum Commands {
         /// Aggregate actual mount/CAS work as numeric checkpoints; no paths or bodies.
         #[arg(long)]
         workspace_read_profile: bool,
-        /// Publish verified lazy subdirectory cache hints in the background (best effort).
+        /// Learn verified subdirectory hints in the background or in memory for live peers (best effort).
         #[arg(long)]
         workspace_async_hints: bool,
         /// Write bounded workspace binding evidence to a new absolute JSONL file.
