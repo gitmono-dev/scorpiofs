@@ -10,7 +10,7 @@ use std::{
 
 use tokio::sync::Mutex as AsyncMutex;
 
-use super::{page_hints::PageHints, ContentKey};
+use super::{facts::Facts, page_hints::PageHints, ContentKey};
 use crate::snapshot::{
     content::{BudgetClass, ContentBudget, Reservation},
     ContentBudgetLimits, ProvenSnapshotFile, ScopeCache, SnapshotError, SnapshotReader,
@@ -70,6 +70,7 @@ impl Rows {
 pub(crate) struct SharedObjects {
     budget: Arc<ContentBudget>,
     hints: PageHints,
+    facts: Facts,
     shards: Box<[AsyncMutex<Option<Rows>>; SHARDS]>,
     _table: Reservation,
 }
@@ -107,6 +108,7 @@ impl SharedObjects {
         Some(Arc::new(Self {
             budget,
             hints: PageHints::default(),
+            facts: Facts::default(),
             shards: Box::new(std::array::from_fn(|_| AsyncMutex::new(None))),
             _table: table,
         }))
@@ -115,6 +117,14 @@ impl SharedObjects {
     #[cfg(test)]
     pub(in crate::snapshot) fn with_test_budget(budget: Arc<ContentBudget>) -> Arc<Self> {
         Self::allocate(budget).unwrap()
+    }
+
+    pub(in crate::snapshot) fn share_file(&self, proof: &mut Arc<ProvenSnapshotFile>) {
+        if let Some(unique) = Arc::get_mut(proof) {
+            if let Some(peer) = self.facts.peer(&self.budget, &unique.shared_file()) {
+                unique.reuse_equal_description(peer);
+            }
+        }
     }
 
     pub(in crate::snapshot) fn hint(&self, digest: &[u8; 32]) -> Option<Vec<u8>> {

@@ -134,8 +134,15 @@ impl std::ops::Deref for FileNode {
 
 #[derive(Clone)]
 pub(crate) enum Node {
-    Dir(DirNode),
+    Dir(Box<DirNode>),
     File(FileNode),
+}
+
+impl Node {
+    // Keep the common file entry small in every inode table slot.
+    fn directory(dir: DirNode) -> Self {
+        Self::Dir(Box::new(dir))
+    }
 }
 
 struct State {
@@ -679,7 +686,7 @@ impl Mst2Fuse {
         };
         state.nodes.insert(
             ROOT_INODE,
-            Node::Dir(DirNode {
+            Node::directory(DirNode {
                 path: String::new(),
                 children: FixedDirectoryIndex::default(),
                 parent: ROOT_INODE,
@@ -1065,7 +1072,13 @@ impl Mst2Fuse {
                 "lazy namespace node budget exceeded",
             ));
         }
-        Self::apply_page_entries(&mut state, inode, &path, &all_entries)?;
+        Self::apply_page_entries(
+            &mut state,
+            inode,
+            &path,
+            &all_entries,
+            hints.map(Arc::as_ref),
+        )?;
         if let Node::Dir(d) = state.nodes.get_mut(&inode).expect("inode exists") {
             d.children.seal();
             d.loaded = true;
@@ -1078,6 +1091,7 @@ impl Mst2Fuse {
         parent_inode: Inode,
         parent_path: &str,
         entries: &ProvenDirectoryEntries,
+        shared: Option<&SharedObjects>,
     ) -> std::result::Result<(), crate::snapshot::SnapshotError> {
         for (index, e) in entries.entries().iter().enumerate() {
             let name = std::str::from_utf8(&e.name)
@@ -1088,11 +1102,6 @@ impl Mst2Fuse {
                     )
                 })?
                 .to_string();
-            let full = if parent_path.is_empty() {
-                name.clone()
-            } else {
-                format!("{parent_path}/{name}")
-            };
             if let Some(existing) = state
                 .nodes
                 .get(&parent_inode)
@@ -1108,8 +1117,12 @@ impl Mst2Fuse {
             let inode = state.next_inode + 1;
             state.next_inode = inode;
             let node = match e.kind {
-                mst2_codec::metapage::EntryKind::Directory => Node::Dir(DirNode {
-                    path: full,
+                mst2_codec::metapage::EntryKind::Directory => Node::directory(DirNode {
+                    path: if parent_path.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{parent_path}/{name}")
+                    },
                     children: FixedDirectoryIndex::default(),
                     parent: parent_inode,
                     loaded: false,
@@ -1120,7 +1133,10 @@ impl Mst2Fuse {
                     membership: Some(entries.directory(index)?),
                 }),
                 _ => {
-                    let proven = entries.file(index)?;
+                    let mut proven = entries.file(index)?;
+                    if let Some(pool) = shared {
+                        pool.share_file(&mut proven);
+                    }
                     Node::File(FileNode {
                         file: proven.shared_file(),
                         proven: Some(proven),
@@ -1183,7 +1199,7 @@ impl Mst2Fuse {
         };
         state.nodes.insert(
             ROOT_INODE,
-            Node::Dir(DirNode {
+            Node::directory(DirNode {
                 path: String::new(),
                 children: FixedDirectoryIndex::default(),
                 parent: ROOT_INODE,
@@ -1261,7 +1277,7 @@ impl Mst2Fuse {
             };
             state.nodes.insert(
                 inode,
-                Node::Dir(DirNode {
+                Node::directory(DirNode {
                     path: path.to_string(),
                     children: FixedDirectoryIndex::default(),
                     parent,
@@ -2485,7 +2501,7 @@ fn ensure_child(
             online_file: None,
         })
     } else {
-        Node::Dir(DirNode {
+        Node::directory(DirNode {
             path: full,
             children: FixedDirectoryIndex::default(),
             parent: parent_inode,

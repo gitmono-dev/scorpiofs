@@ -28,6 +28,23 @@ use serde_json::{json, Value};
 
 use super::*;
 
+impl Mst2Fuse {
+    pub(crate) fn test_lazy_file(
+        &self,
+        inode: u64,
+    ) -> (Arc<SnapshotFile>, Arc<ProvenSnapshotFile>) {
+        let Node::File(node) = self.node(inode).unwrap() else {
+            panic!("not a file")
+        };
+        (node.file, node.proven.unwrap())
+    }
+}
+
+#[test]
+fn directory_storage_is_out_of_line_for_file_slots() {
+    assert!(std::mem::size_of::<Node>() <= 4 * std::mem::size_of::<usize>());
+}
+
 static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(target_os = "linux")]

@@ -298,12 +298,20 @@ async fn deferred_siblings_share_subdirectory_bytes_without_persisting_private_p
     }
     assert_eq!(server.fixture.metadata_calls.load(Ordering::SeqCst), 1);
     let stable = &server.fixture.pages["/stable"];
+    let mut facts = Vec::new();
     for (view, store, controls) in &views {
-        assert!(nested_file(view).await > 1);
+        let inode = nested_file(view).await;
+        assert!(inode > 1);
+        facts.push(view.test_lazy_file(inode));
         assert_eq!(server.fixture.metadata_calls.load(Ordering::SeqCst), 2);
         assert!(!page_path(store, stable).exists());
         assert!(page_path(store, &server.fixture.pages["/"]).exists());
         metadata_only(store, &server.fixture, controls);
+    }
+    for (file, proof) in &facts[1..] {
+        assert!(Arc::ptr_eq(&facts[0].0, file));
+        assert!(!Arc::ptr_eq(&facts[0].1, proof));
+        assert!(Arc::ptr_eq(file, &proof.shared_file()));
     }
     // A separate scope directory must fetch its own bytes, even with the
     // exact same server and verified digest. Single mounts continue learning.
@@ -313,9 +321,12 @@ async fn deferred_siblings_share_subdirectory_bytes_without_persisting_private_p
     let next = Mst2Fuse::from_reader_lazy(reader, Some(store.clone()))
         .await
         .unwrap();
-    assert!(nested_file(&next).await > 1);
+    let foreign = next.test_lazy_file(nested_file(&next).await);
+    assert_eq!(facts[0].0, foreign.0);
+    assert!(!Arc::ptr_eq(&facts[0].0, &foreign.0));
     assert_eq!(server.fixture.metadata_calls.load(Ordering::SeqCst), 4);
     assert_eq!(fs::read(page_path(&store, stable)).unwrap(), *stable);
+    drop(facts);
     drop(views);
     let reader = server.reader().await;
     let (store, _) = managed(&temp, 9335, &reader);
