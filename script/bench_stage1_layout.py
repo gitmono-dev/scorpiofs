@@ -67,8 +67,8 @@ def du(paths):
     )
 
 
-def pool(fn, paths):
-    with ThreadPoolExecutor(4) as executor:
+def pool(fn, paths, workers=4):
+    with ThreadPoolExecutor(workers) as executor:
         return list(executor.map(fn, paths))
 
 
@@ -226,11 +226,25 @@ def retire_overlay_work(path):
 
 
 class Layout:
-    def __init__(self, kind, wb, manifest, ref):
+    def __init__(
+        self, kind, wb, manifest, ref, *, native_dir=None, async_hints=False, refresh_workers=4
+    ):
+        check(not async_hints or kind == "scorpio", "async hints require a lazy v3 view")
+        check(
+            refresh_workers in (4, 16) and (refresh_workers == 4 or kind != "git"),
+            "invalid refresh concurrency",
+        )
+        self.refresh_workers = refresh_workers
+        if native_dir is not None:
+            check(
+                kind in ("scorpio", "full", "erofs") and re.fullmatch("[a-z0-9-]+", native_dir),
+                "invalid native client folder",
+            )
         self.kind = kind
         self.wb = wb
         self.layer = kind == "layerfs"
-        self.ovl = kind == "overlay"
+        self.ovl = kind in ("overlay", "erofs")
+        self.erofs = None
         self.mounted_source = kind != "git"
         self.native = None
         self.ref = ref
@@ -291,9 +305,30 @@ class Layout:
                 "LayerFS pin or permissions",
             )
             self.meta["pin"] = pin
-        if kind in ("scorpio", "full"):
-            self.native = Native(ROOT, self.base, manifest, full=kind == "full")
-            self.meta["pin"] = self.native.meta
+        if kind in ("scorpio", "full", "erofs"):
+            binary_root = ROOT / native_dir if native_dir else ROOT
+            check(
+                binary_root.resolve(strict=True) == binary_root
+                and binary_root.stat().st_uid == os.getuid()
+                and not (binary_root.stat().st_mode & 0o022),
+                "unsafe binary root",
+            )
+            if kind == "erofs":
+                from stage1_erofs import Erofs
+
+                self.erofs = Erofs(binary_root, self.base, manifest)
+                self.meta.update(pin=self.erofs.reader.meta, erofs=self.erofs.meta)
+            else:
+                self.native = Native(
+                    binary_root,
+                    self.base,
+                    manifest,
+                    full=kind == "full",
+                    async_hints=async_hints,
+                )
+                self.meta["async_hints"] = async_hints
+                self.meta["pin"] = self.native.meta
+        self.meta["refresh_workers"] = refresh_workers
         self.paths = [self.wt / str(i) for i in range(16)]
         self.gitdirs = []
         self.mounted = []
@@ -316,7 +351,11 @@ class Layout:
         if not self.mounted_source:
             return
         anchor(self.db, mkdir(self.seed), self.ref)
-        if self.ovl:
+        if self.erofs:
+            self.erofs.start(self.seed)
+            self.erofs.materialize()
+            shutil.rmtree(self.seed)
+        elif self.ovl:
             # Same source mount recipe as the ScorpioFS build-view controller.
             run("sudo", "-n", "/usr/bin/mount", "-in", "--bind", self.seed, self.seed)
             run("sudo", "-n", "/usr/bin/mount", "-in", "-o", "remount,bind,ro", self.seed)
@@ -338,6 +377,17 @@ class Layout:
             self.native.start(self.seed)
             shutil.rmtree(self.seed)
 
+    def activate(self, reuse):
+        if self.erofs:
+            if reuse:
+                self.erofs.materialize()
+            self.erofs.activate(mkdir(self.seed))
+        elif reuse and self.layer:
+            check(
+                self.cli("branch", "get", PROJECT, "main") == self.meta["main"],
+                "wrong LayerFS base",
+            )
+
     def mount_tree(self, p):
         name = f"wt{p.name}"
         registration = self.registrations / p.name
@@ -348,6 +398,8 @@ class Layout:
             upper = mkdir(part / "upper")
             work = mkdir(part / "work")
             opts = f"lowerdir={self.seed},upperdir={upper},workdir={work},userxattr,index=off"
+            if self.erofs:
+                opts = "nosuid,nodev," + opts
             run(
                 "sudo", "-n", "/usr/bin/mount", "-in", "-t", "overlay", "overlay", "-o", opts, p
             )
@@ -403,7 +455,7 @@ class Layout:
                 command(p, "read-tree", self.ref)
                 command(p, "update-index", "--refresh")
 
-            pool(index, self.paths)
+            pool(index, self.paths, self.refresh_workers)
 
         mounts = [mount(p) for p in self.paths]
         for fs, src, flags in mounts:
@@ -448,12 +500,14 @@ class Layout:
         # Never traverse a FUSE mount or count a lower sixteen times.
         return dict(
             checkouts=du(self.paths) if self.kind == "git" else 0,
-            seed=du([self.seed]) if self.ovl else 0,
+            seed=du([self.seed]) if self.kind == "overlay" else 0,
             upper=du([self.parts / p.name / "upper" for p in self.paths]) if self.ovl else 0,
             store=du([self.home])
             if self.layer
             else du([self.native.home])
             if self.native
+            else du([self.erofs.home])
+            if self.erofs
             else 0,
             control=du(self.gitdirs),
             auxiliary=du(
@@ -475,6 +529,8 @@ class Layout:
             self.native.close()
         if self.ovl and mounted(self.seed):
             run("sudo", "-n", "/usr/bin/umount", self.seed)
+        if self.erofs:
+            self.erofs.close()
         check(
             str(self.base) + "/" not in Path("/proc/self/mountinfo").read_text(),
             "nested mount after cleanup",
@@ -523,11 +579,22 @@ class Layout:
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument(
-        "--kind", choices=["git", "overlay", "layerfs", "scorpio", "full"], required=True
+        "--kind",
+        choices=["git", "overlay", "layerfs", "scorpio", "full", "erofs"],
+        required=True,
     )
     ap.add_argument("--label", required=True)
     ap.add_argument("--writeback", action="store_true")
+    ap.add_argument(
+        "--reuse-base",
+        action="store_true",
+        help="prepare and sync a new base before timing a second invocation",
+    )
     ap.add_argument("--pin", type=Path)
+    ap.add_argument("--native-dir", help="pinned subdirectory holding the client and fixture")
+    ap.add_argument("--async-hints", action="store_true")
+    ap.add_argument("--refresh-workers", choices=[4, 16], type=int, default=4)
+    ap.add_argument("--observe-pressure", action="store_true")
     ap.add_argument(
         "--probe-one", action="store_true", help="one mount for provisioning diagnostics only"
     )
@@ -547,9 +614,24 @@ def main():
     record = ROOT / (args.label + ".layout.json")
     check(not os.path.lexists(record), "existing case")
     manifest = args.pin or Path(
-        "scorpio-pin.json" if args.kind in ("scorpio", "full") else "layer-pin.json"
+        "scorpio-pin.json"
+        if args.kind in ("scorpio", "full")
+        else "image-pin.json"
+        if args.kind == "erofs"
+        else "layer-pin.json"
     )
-    case = Layout(args.kind, args.writeback, manifest, history[0])
+    check(not args.reuse_base or args.kind in ("erofs", "layerfs"), "unsupported warm source")
+    case = Layout(
+        args.kind,
+        args.writeback,
+        manifest,
+        history[0],
+        native_dir=args.native_dir,
+        async_hints=args.async_hints,
+        refresh_workers=args.refresh_workers,
+    )
+    if case.erofs or case.layer:
+        case.meta["reuse_base"] = args.reuse_base
     if args.probe_one:
         check(args.provision_only, "one view cannot run the 16-way replay")
         case.paths = case.paths[:1]
@@ -567,17 +649,37 @@ def main():
         )
 
     watch = Monitor()
-    watch.thread.start()
-    start = mark()
+    pressure = None
+    if args.observe_pressure:
+        from stage1_pressure import Pressure
+
+        pressure = Pressure()
+
+    def sample(name):
+        value = mark()
+        if pressure:
+            pressure.capture(name, watch.services)
+        return value
+
     ok = False
     try:
-        case.prepare()
+        if args.reuse_base:
+            upfront = mark()
+            case.prepare()
+            start = sample("begin")
+            log("base_preparation", upfront, start)
+        else:
+            start = sample("begin")
+        watch.thread.start()
+        if not args.reuse_base:
+            case.prepare()
+        case.activate(args.reuse_base)
         if case.native:
             watch.services = dict(
                 scorpio=Path("/proc") / str(case.native.service.pid),
                 source=Path("/proc") / str(case.native.source.pid),
             )
-        middle = mark()
+        middle = sample("import")
         log("import", start, middle)
         case.populate()
         if case.layer:
@@ -585,19 +687,21 @@ def main():
             watch.services = dict(layerfs=pid)
         if case.native:
             data["mst_ready"] = case.native.stats()
-        ready = mark()
+        ready = sample("worktrees")
         log("worktrees", middle, ready)
         log("provision", start, ready)
         if not args.provision_only:
             subprocess.run(args.command[1:], check=True, env=env)
             check((ROOT / f"lab/{args.label}/20.json").is_file(), "replay missing")
-        done = mark()
+        done = sample("commands")
         log("commands", ready, done)
         case.persist()
-        durable = mark()
+        durable = sample("persist")
         log("persist", done, durable)
         log("total", start, durable)
         data["memory"] = watch.close()
+        if pressure:
+            data["pressure"] = pressure.finish()
         if case.native:
             data["mst_final"] = case.native.stats()
         case.verify(history[0 if args.provision_only else -1])

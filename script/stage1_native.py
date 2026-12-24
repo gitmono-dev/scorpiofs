@@ -44,7 +44,8 @@ def pin(binary, expected):
 
 
 class Native:
-    def __init__(self, root, base, manifest, *, full=False):
+    def __init__(self, root, base, manifest, *, full=False, async_hints=False):
+        self.async_hints = async_hints
         self.cli = root / "scorpio"
         self.server = root / "snapshot_source"
         self.home = base / "mst"
@@ -65,7 +66,7 @@ class Native:
         self.seen = set()
         self.full = full
 
-    def start(self, seed):
+    def start_source(self, seed):
         self.home.mkdir(mode=0o700)
         with (self.home / "source.log").open("x") as f:
             self.source = subprocess.Popen(
@@ -97,13 +98,17 @@ class Native:
         ):
             cfg[key] = str(self.home / key)
         self.conf.write_text("".join(f"{k} = {json.dumps(v)}\n" for k, v in cfg.items()))
+
+    def start(self, seed):
+        self.start_source(seed)
         with socket.socket() as port:
             port.bind(("127.0.0.1", 0))
             host = f"127.0.0.1:{port.getsockname()[1]}"
         self.api = "http://" + host
+        options = ["--workspace-async-hints"] if self.async_hints else []
         with (self.home / "service.log").open("x") as log:
             self.service = subprocess.Popen(
-                [self.cli, "--config-path", self.conf, "serve", "--http-addr", host],
+                [self.cli, "--config-path", self.conf, "serve", "--http-addr", host, *options],
                 cwd=self.home,
                 env=self.env,
                 stdout=log,
