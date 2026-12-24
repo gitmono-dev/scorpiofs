@@ -7,6 +7,8 @@ import unittest
 
 from rustc_frontier import side
 from stage1_object import (
+    rebase_dep,
+    PATH_TOKEN,
     Store,
     decode,
     key_for,
@@ -129,12 +131,18 @@ class Handoff(unittest.TestCase):
         self.current = library("new", self.meta)
         self.depname = dep.name
 
-    def request(self, n, *, job=None, source=None, dep=b"current alpha", bad=False):
+    def request(
+        self, n, *, job=None, source=None, dep=b"current alpha", bad=False, attempt=None
+    ):
         root = self.home / str(n) / "buck-out"
         root.mkdir(parents=True)
-        arg = root / self.depname
+        folder = root
+        if attempt:
+            folder = root / attempt / "art/root/conf/node"
+            folder.mkdir(parents=True)
+        arg = folder / self.depname
         arg.write_bytes(dep)
-        dst = root / self.anchor.name
+        dst = folder / self.anchor.name
         with Store(job or self.job, source or self.source, [arg], root) as store:
             result = store.load(dst)
             if result is None:
@@ -150,6 +158,48 @@ class Handoff(unittest.TestCase):
         self.assertEqual(side(dst).read_text(), f"{side(dst)}: compiler/beta/lib.rs {arg}\n")
         self.assertEqual(dst.stat().st_nlink, 1)
         return result
+
+    def test_offline_reader_rebuilds_members_and_rejects_a_wrong_receipt(self):
+        from audit_stage1_cache import extract
+
+        record = self.request(11, attempt="one") | {"metadata": sha(self.meta)}
+        self.anchor.with_suffix(".rmeta").write_bytes(b"metadata")
+        scratch = self.home / "scratch"
+        scratch.mkdir()
+        ctx = [self.root, scratch, None, self.anchor.parent]
+        value, counts = extract(self.job, record, *ctx)
+        self.assertEqual(value["archive"], sha(self.current))
+        self.assertEqual(counts["borrowed_bytes"], record["borrowed"])
+        self.assertEqual(counts["same_metadata"], 0)
+        self.assertGreater(counts["borrowed_objects"], 0)
+        self.assertFalse(list(scratch.iterdir()))
+        with self.assertRaisesRegex(ValueError, "wrong cached result"):
+            extract(self.job, record | {"archive": sha(b"bad")}, *ctx)
+
+    def test_attempt_specific_isolation_and_same_inputs(self):
+        a = self.request(8, attempt="job-a")
+        b = self.request(9, attempt="job-b")
+        self.assertEqual(a["key"], b["key"])
+        self.assertEqual(b["cache"], "restored")
+
+    def test_mixed_bucket_cannot_hide_stale_dependencies(self):
+        base = Path("/work/buck-out")
+        live = base / "job-a/art/root/cfg/node/lib.rmeta"
+        prior = PATH_TOKEN + b"job-b/art/root/cfg/node/lib.rmeta"
+        self.assertEqual(rebase_dep(prior, base, [live]), str(live).encode())
+        for invalid in [
+            prior + b" " + PATH_TOKEN + b"job-a/art/root/dep",
+            PATH_TOKEN + b"../art/root/x",
+            PATH_TOKEN + b"job-b/cache/key",
+        ]:
+            with self.assertRaises(ValueError):
+                rebase_dep(invalid, base, [live])
+        with self.assertRaises(ValueError):
+            rebase_dep(prior, base, [live, base / "job-b/art/root/cfg/node/lib.rmeta"])
+        # Rebinding a key cannot turn another target into our input.
+        self.assertNotEqual(
+            rebase_dep(prior.replace(b"cfg/", b"old/"), base, [live]), str(live).encode()
+        )
 
     def test_concurrent_publisher_and_distinct_buck_output_roots(self):
         with ThreadPoolExecutor(8) as pool:

@@ -82,6 +82,35 @@ def canonical_dep(raw, root):
     return raw.replace(os.fsencode(root) + b"/", PATH_TOKEN)
 
 
+def rebase_dep(dep, root, declared):
+    """Rebind a local Buck output root, including its per-attempt isolation.
+
+    Only the private namespace can vary. Preserve the cell, configuration,
+    target and filename. check_evidence subsequently verifies every resolved
+    active compiler input and the depfile's own exact destination. A mixed
+    namespace must never be normalized into a single apparent producer.
+    """
+    physical = os.fsencode(root) + b"/"
+    targets = [p.relative_to(root).parts for p in declared]
+    if not targets or all(len(t) == 1 for t in targets):
+        return dep.replace(PATH_TOKEN, physical)
+    require(
+        all(len(t) > 2 and t[1] == "art" for t in targets), "unrecognized Buck2 output tree"
+    )
+    current = {os.fsencode(t[0]) for t in targets}
+    origins = set()
+    for token in dep.split(PATH_TOKEN)[1:]:
+        name, sep, suffix = token.partition(b"/")
+        require(sep and suffix.startswith(b"art/"), "unsupported Buck2 dep-info path")
+        origins.add(name)
+    require(
+        len(current) == len(origins) == 1
+        and all(re.fullmatch(rb"[0-9A-Za-z_][0-9A-Za-z_.-]*", s) for s in origins | current),
+        "mixed or invalid Buck2 isolation directories",
+    )
+    return dep.replace(PATH_TOKEN + origins.pop() + b"/", physical + current.pop() + b"/")
+
+
 class Zstd:
     """Single bounded frame; the Linux fixture already depends on libzstd."""
 
@@ -439,7 +468,7 @@ class Store(Result):
             ):
                 meta, dep = decode(info, data, seed, pending)
             pending.with_suffix(".rmeta").write_bytes(meta)
-            rebased = dep.replace(PATH_TOKEN, os.fsencode(self.buck_out) + b"/")
+            rebased = rebase_dep(dep, self.buck_out, [dest, *self.bindings])
             # Validate at the final lexical location before making any output
             # visible to Buck. The .d file names this invocation, not its owner.
             side(pending).write_bytes(rebased)
@@ -477,9 +506,7 @@ class LinkStore(Result):
         with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
             pending = Path(tmp) / dest.name
             dep = decode_link(info, data, pending)
-            side(pending).write_bytes(
-                dep.replace(PATH_TOKEN, os.fsencode(self.buck_out) + b"/")
-            )
+            side(pending).write_bytes(rebase_dep(dep, self.buck_out, self.bindings))
             check_evidence(self.job, dest, self.bindings, self.buck_out, staged=side(pending))
             # Never truncate an existing inode: it may have a Cargo alias.
             side(pending).replace(side(dest))
