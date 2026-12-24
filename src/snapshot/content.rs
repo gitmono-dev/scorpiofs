@@ -183,7 +183,7 @@ impl ContentBudget {
 }
 
 pub(crate) struct Reservation {
-    _local: OwnedSemaphorePermit,
+    local: OwnedSemaphorePermit,
     _global: OwnedSemaphorePermit,
 }
 
@@ -212,7 +212,7 @@ impl Reservation {
             })
             .map_err(|_| capacity_limit())?;
         Ok(Self {
-            _local: local,
+            local,
             _global: global,
         })
     }
@@ -229,7 +229,7 @@ fn capacity_limit() -> SnapshotError {
 /// by the one admitted allocation; no method exposes a mutable Vec or grows it.
 pub(crate) struct AccountedBuffer {
     bytes: Vec<u8>,
-    _reservation: Reservation,
+    reservation: Reservation,
 }
 
 impl AccountedBuffer {
@@ -257,10 +257,7 @@ impl AccountedBuffer {
                 "unexpected fixed buffer capacity",
             ));
         }
-        Ok(Self {
-            bytes,
-            _reservation: reservation,
-        })
+        Ok(Self { bytes, reservation })
     }
 
     pub(crate) fn as_bytes(&self) -> &[u8] {
@@ -419,6 +416,13 @@ impl VerifiedContent {
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// All verified bodies use exact-sized output buffers with the same
+    /// owner overhead. This is a retention hint, never an admission grant.
+    /// The real copy still has to reserve both local and process capacity.
+    pub(super) fn copy_may_fit(&self, budget: &ContentBudget) -> bool {
+        budget.output.available_permits() >= self.buffer.reservation.local.num_permits()
     }
 
     /// Only an already verified immutable owner can create a separately

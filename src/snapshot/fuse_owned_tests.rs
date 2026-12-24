@@ -607,6 +607,98 @@ impl Server {
 }
 
 #[tokio::test]
+async fn shared_object_window_advances_under_pressure_and_pays_each_reply() {
+    let _serial = TEST_LOCK.lock().await;
+    // Both valid whole-file digests go to the same shard. Keep two live
+    // consumers, but leave space for a table and exactly one shared payload.
+    let mut fixture = Fixture::new(false, true);
+    fixture.bodies.insert("file017".into(), vec![17; 8192]);
+    let server = Server::start(fixture.with_large(), 8 * 1024 * 1024).await;
+    let reader = &server.reader;
+    let names = ["file006", "file017"];
+    let keys = names.map(|name| {
+        let bytes = &server.fixture.bodies[name];
+        ContentKey::new(&id(&hash(bytes)), bytes.len() as u64).unwrap()
+    });
+    assert_eq!(
+        hash(&server.fixture.bodies[names[0]])[0],
+        hash(&server.fixture.bodies[names[1]])[0]
+    );
+    let pool_bytes = 256 * 1024;
+    let budget = ContentBudget::new(ContentBudgetLimits::new(pool_bytes, 1024).unwrap());
+    let view = SharedObjects::with_test_budget(budget.clone());
+    let table = budget.usage().output_bytes;
+    let pressure = budget
+        .reserve_test_capacity(pool_bytes - table - 12 * 1024, 0)
+        .unwrap();
+    let peer = view.clone();
+    let mut held = None;
+    for i in 0..8 {
+        let k = i % 2;
+        let proven = reader.prove_file(names[k]).await.unwrap();
+        let (first, next) = tokio::join!(
+            view.fetch(keys[k], reader, &proven),
+            peer.fetch(keys[k], reader, &proven),
+        );
+        let first = first.unwrap();
+        let next = next.unwrap();
+        assert_eq!(first.as_bytes(), server.fixture.bodies[names[k]]);
+        assert_eq!(first.as_bytes(), next.as_bytes());
+        assert!(!Arc::ptr_eq(&first, &next));
+        assert_eq!(server.fixture.requests.load(Ordering::SeqCst), i + 1);
+        assert!(budget.usage().output_bytes <= pool_bytes);
+        if i == 0 {
+            held = Some(first);
+        }
+    }
+    drop((view, peer, pressure));
+    assert_eq!(budget.usage().output_bytes, 0);
+    assert_eq!(held.as_ref().unwrap().as_bytes(), &[6; 8192]);
+    assert!(reader.content_usage().output_bytes > 8192);
+    drop(held);
+    assert_eq!(reader.content_usage().output_bytes, 0);
+}
+
+#[tokio::test]
+async fn shared_window_rejects_bad_wire_and_does_not_retain_failed_copies() {
+    let _serial = TEST_LOCK.lock().await;
+    let server = Server::start(Fixture::new(false, true), 8 * 1024 * 1024).await;
+    let reader = &server.reader;
+    let proven = reader.prove_file("file000").await.unwrap();
+    let body = &server.fixture.bodies["file000"];
+    let key = ContentKey::new(&id(&hash(body)), body.len() as u64).unwrap();
+    let pool_bytes = 256 * 1024;
+    let budget = ContentBudget::new(ContentBudgetLimits::new(pool_bytes, 1024).unwrap());
+    let view = SharedObjects::with_test_budget(budget.clone());
+    let table = budget.usage().output_bytes;
+    server.fixture.mode.store(1, Ordering::SeqCst);
+    assert!(view.fetch(key, reader, &proven).await.is_err());
+    assert_eq!(budget.usage().output_bytes, table);
+    server.fixture.mode.store(0, Ordering::SeqCst);
+    let pressure = budget
+        .reserve_test_capacity(pool_bytes - table - 4096, 0)
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            view.fetch(key, reader, &proven).await.unwrap().as_bytes(),
+            body.as_slice()
+        );
+    }
+    assert_eq!(server.fixture.requests.load(Ordering::SeqCst), 3);
+    drop(pressure);
+    for _ in 0..2 {
+        assert_eq!(
+            view.fetch(key, reader, &proven).await.unwrap().as_bytes(),
+            body.as_slice()
+        );
+    }
+    assert_eq!(server.fixture.requests.load(Ordering::SeqCst), 4);
+    drop(view);
+    assert_eq!(budget.usage().output_bytes, 0);
+    assert_eq!(reader.content_usage().output_bytes, 0);
+}
+
+#[tokio::test]
 async fn no_pages_public_constructors_keep_path_requests_independent_and_actual_replies_paid() {
     let _serial = TEST_LOCK.lock().await;
     for (stored, objects) in [(false, true), (true, true), (false, false), (true, false)] {

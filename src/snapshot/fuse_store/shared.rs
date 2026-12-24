@@ -1,7 +1,7 @@
 //! Process-local MST/2 OBJECT reuse between live lazy mounts of one bound
 //! snapshot. No path proof, credential, lease or durable pin is shared.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     mem::size_of,
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock, Weak},
@@ -27,46 +27,48 @@ type Row = (ContentKey, Arc<VerifiedContent>);
 // All views together share this separate ceiling *inside* the normal process
 // output quota. Never pin the producing reader's local credits on behalf of
 // a peer or let a cache hit escape the consuming reader's quota.
-fn pool() -> &'static ContentBudget {
+fn pool() -> &'static Arc<ContentBudget> {
     static BUDGET: OnceLock<Arc<ContentBudget>> = OnceLock::new();
     BUDGET.get_or_init(|| ContentBudget::new(ContentBudgetLimits::new(POOL_BYTES, 1024).unwrap()))
 }
 
 struct Rows {
-    entries: Vec<Row>,
-    next: usize,
+    entries: VecDeque<Row>,
     _table: Reservation,
 }
 
 impl Rows {
-    fn new() -> Option<Self> {
-        let table = pool()
+    fn new(budget: &ContentBudget) -> Option<Self> {
+        let table = budget
             .reserve(BudgetClass::Output, SLOTS * size_of::<Row>())
             .ok()?;
-        let mut entries = Vec::new();
+        let mut entries = VecDeque::new();
         entries.try_reserve_exact(SLOTS).ok()?;
         (entries.capacity() == SLOTS).then_some(Self {
             entries,
-            next: 0,
             _table: table,
         })
     }
 
-    fn insert(&mut self, key: ContentKey, body: &VerifiedContent) {
-        let entry = match body.copy_to_budget(pool()) {
-            Ok(copy) => (key, copy),
-            Err(_) => return,
-        };
-        if self.entries.len() == SLOTS {
-            self.entries[self.next] = entry;
-            self.next = (self.next + 1) % SLOTS;
-        } else {
-            self.entries.push(entry);
+    fn insert(&mut self, key: ContentKey, body: &VerifiedContent, budget: &ContentBudget) {
+        // Free the oldest references *before* trying to reserve a replacement.
+        // Otherwise a full byte pool can serve the first part of a scan forever
+        // and miss every later request, even from a concurrent sibling view.
+        // Never wait for held copies, borrow quota, or lock another shard.
+        while !self.entries.is_empty()
+            && (self.entries.len() == SLOTS || !body.copy_may_fit(budget))
+        {
+            self.entries.pop_front();
+        }
+        // Other shards may race this hint. A lost race skips optional retention.
+        if let Ok(copy) = body.copy_to_budget(budget) {
+            self.entries.push_back((key, copy));
         }
     }
 }
 
 pub(crate) struct SharedObjects {
+    budget: Arc<ContentBudget>,
     shards: Box<[AsyncMutex<Option<Rows>>; SHARDS]>,
     _table: Reservation,
 }
@@ -87,7 +89,13 @@ impl SharedObjects {
         if views.len() >= MAX_VIEWS {
             return None;
         }
-        let table = pool()
+        let view = Self::allocate(pool().clone())?;
+        views.insert(id, Arc::downgrade(&view));
+        Some(view)
+    }
+
+    fn allocate(budget: Arc<ContentBudget>) -> Option<Arc<Self>> {
+        let table = budget
             .reserve(
                 BudgetClass::Output,
                 size_of::<Self>()
@@ -95,12 +103,16 @@ impl SharedObjects {
                     + 2 * size_of::<usize>(),
             )
             .ok()?;
-        let view = Arc::new(Self {
+        Some(Arc::new(Self {
+            budget,
             shards: Box::new(std::array::from_fn(|_| AsyncMutex::new(None))),
             _table: table,
-        });
-        views.insert(id, Arc::downgrade(&view));
-        Some(view)
+        }))
+    }
+
+    #[cfg(test)]
+    pub(in crate::snapshot) fn with_test_budget(budget: Arc<ContentBudget>) -> Arc<Self> {
+        Self::allocate(budget).unwrap()
     }
 
     /// Called only after this mount's own path validation and a true local
@@ -131,10 +143,10 @@ impl SharedObjects {
         proven.validate(reader).await?;
         if body.matches_integrity(&key.digest, key.size) {
             if guard.is_none() {
-                *guard = Rows::new();
+                *guard = Rows::new(&self.budget);
             }
             if let Some(rows) = guard.as_mut() {
-                rows.insert(key, &body);
+                rows.insert(key, &body, &self.budget);
             }
         }
         Ok(body)
