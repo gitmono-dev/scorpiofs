@@ -293,7 +293,16 @@ pub(super) struct WriteAdmission {
     directory: PathBuf,
     intent_name: Option<String>,
     temporary_name: String,
-    _budget: Option<Arc<HydrationBudget>>,
+    budget: Option<Arc<HydrationBudget>>,
+    maximum_bytes: u64,
+}
+
+fn writer_charge(entries: usize, maximum_bytes: u64) -> Result<u64, SnapshotError> {
+    (entries as u64)
+        .checked_mul(ENTRY_CHARGE)
+        .and_then(|n| n.checked_add(CONTROL_BYTES))
+        .and_then(|n| n.checked_add(maximum_bytes))
+        .ok_or_else(|| limit("cache write reservation overflow"))
 }
 
 impl WriteAdmission {
@@ -347,11 +356,7 @@ impl WriteAdmission {
         let entries = count
             .checked_add(2)
             .ok_or_else(|| limit("cache entry count overflow"))?;
-        let charge = (entries as u64)
-            .checked_mul(ENTRY_CHARGE)
-            .and_then(|n| n.checked_add(CONTROL_BYTES))
-            .and_then(|n| n.checked_add(maximum_bytes))
-            .ok_or_else(|| limit("cache write reservation overflow"))?;
+        let charge = writer_charge(entries, maximum_bytes)?;
         if let Some(budget) = budget {
             if budget.scope != scope {
                 return Err(integrity("hydration reservation crosses managed scopes"));
@@ -446,14 +451,44 @@ impl WriteAdmission {
             maximum_bytes,
         };
         raw_atomic(&scope.join(INTENTS), &intent_name, &intent)?;
+        #[cfg(test)]
+        tests::record_blob_intent(directory);
         Ok(Self {
             _fence: fence,
             scope,
             directory: directory.to_path_buf(),
             intent_name: Some(intent_name),
             temporary_name,
-            _budget: budget,
+            budget,
+            maximum_bytes,
         })
+    }
+
+    /// Reuse only the durable declaration of one exact scratch name, never
+    /// the previous inode or its proof. The caller must close and unlink the
+    /// previous temporary, then use create_new for the next verified blob.
+    /// Recovery discards this name; it never infers a final target from it.
+    pub(super) fn reserve_next_blob(
+        &mut self,
+        directory: &Path,
+        name: &str,
+        bytes: u64,
+        owner: Option<&Arc<HydrationBudget>>,
+    ) -> Result<bool, SnapshotError> {
+        let (Some(held), Some(owner)) = (&self.budget, owner) else {
+            return Ok(false);
+        };
+        if self.directory != directory || !Arc::ptr_eq(held, owner) {
+            return Err(integrity("CAS batch crossed the hydration owner"));
+        }
+        validate_child(name)?;
+        if bytes > self.maximum_bytes {
+            return Ok(false);
+        }
+        // Each file still consumes a full single-write charge. In particular
+        // a corrupt same-size resume candidate must obtain extra capacity.
+        held.consume(writer_charge(3, bytes)?)?;
+        Ok(true)
     }
 
     pub(super) fn temporary_path(&self) -> PathBuf {

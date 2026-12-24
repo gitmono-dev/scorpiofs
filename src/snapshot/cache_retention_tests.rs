@@ -1273,3 +1273,150 @@ async fn owner_pack_must_still_match_when_content_finishes() {
     assert!(!store.is_snapshot_complete().unwrap());
     hydrate_nested(&store, &closure).await;
 }
+
+#[test]
+fn serial_blob_reservation_reuses_only_its_exact_scratch_and_pays_per_object() {
+    let temp = canonical_retention_tempdir();
+    let (context, closure) = root(&[("a", b"hello"), ("b", b"tiny")]);
+    let store = managed(&temp, &context, 771);
+    store.retain_snapshot_root(&closure).unwrap();
+    let _tx = store.transaction().unwrap();
+    let budget = HydrationBudget::reserve(&store, closure.files(), Some(&closure))
+        .unwrap()
+        .unwrap();
+    let dir = store.content_dir();
+    let first = "a".repeat(64);
+    let next = "b".repeat(64);
+    let mut admission = WriteAdmission::begin_with_budget(dir, &first, 5, Some(budget.clone()))
+        .unwrap()
+        .unwrap();
+    let path = admission.temporary_path();
+    let remaining = *budget.remaining.lock().unwrap();
+    assert!(!admission
+        .reserve_next_blob(dir, &next, 6, Some(&budget))
+        .unwrap());
+    assert!(!admission.reserve_next_blob(dir, &next, 4, None).unwrap());
+    assert!(admission
+        .reserve_next_blob(store.root(), &next, 4, Some(&budget))
+        .is_err());
+    assert!(admission
+        .reserve_next_blob(dir, "../wrong", 4, Some(&budget))
+        .is_err());
+    assert_eq!(*budget.remaining.lock().unwrap(), remaining);
+    assert!(admission
+        .reserve_next_blob(dir, &next, 4, Some(&budget))
+        .unwrap());
+    assert_eq!(admission.temporary_path(), path);
+    assert_eq!(
+        *budget.remaining.lock().unwrap(),
+        remaining - writer_charge(3, 4).unwrap()
+    );
+    // A failed repair reservation must not admit another file or drop the
+    // declaration covering an interrupted previous temporary.
+    *budget.remaining.lock().unwrap() = 0;
+    let ledger = scope(&store).join(LEDGER);
+    let mut charges: Charges = read_record(&ledger, CONTROL_BYTES as usize).unwrap();
+    charges.bytes = limits().max_bytes;
+    raw_atomic(&scope(&store), LEDGER, &charges).unwrap();
+    assert_eq!(
+        admission
+            .reserve_next_blob(dir, &next, 3, Some(&budget))
+            .unwrap_err()
+            .code,
+        SnapshotErrorCode::LimitExceeded
+    );
+    let intent = scope(&store)
+        .join(INTENTS)
+        .join(admission.intent_name.as_ref().unwrap());
+    assert!(intent.is_file());
+    drop(admission);
+    assert!(!intent.exists());
+}
+
+thread_local! {
+    static BLOB_INTENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn record_blob_intent(directory: &Path) {
+    if directory.file_name().is_some_and(|name| name == "blobs") {
+        BLOB_INTENTS.with(|n| n.set(n.get() + 1));
+    }
+}
+
+#[tokio::test]
+async fn managed_batches_reuse_one_intent_without_reusing_an_inode_or_a_proof() {
+    use std::collections::HashMap;
+    let temp = canonical_retention_tempdir();
+    let files: &[(&str, &[u8])] = &[
+        ("a", b"zero"),
+        ("b", b"the largest blob"),
+        ("c", b"x"),
+        ("copy", b"zero"),
+        ("d", b"small"),
+    ];
+    let (context, closure) = root(files);
+    let store = managed(&temp, &context, 772);
+    store.retain_snapshot_root(&closure).unwrap();
+    let view = ViewMeta {
+        snapshot_id: closure.snapshot_id().into(),
+        namespace_view_id: closure.descriptor().namespace_view_id.clone(),
+        scope: "/code".into(),
+        lease_id: "lease-fixture".into(),
+    };
+    let bodies: HashMap<_, _> = files
+        .iter()
+        .map(|(_, b)| (durable::digest_of(b), Arc::new(b.to_vec())))
+        .collect();
+    let fetch = |corrupt: bool| {
+        let mut bodies = bodies.clone();
+        if corrupt {
+            bodies.insert(durable::digest_of(b"x"), Arc::new(b"y".to_vec()));
+        }
+        move |_: Vec<crate::snapshot::SnapshotFile>| -> futures::future::BoxFuture<
+            'static,
+            Result<HashMap<String, Arc<Vec<u8>>>, SnapshotError>,
+        > {
+            let result = bodies.clone();
+            Box::pin(async move { Ok(result) })
+        }
+    };
+    let large = |_| -> futures::future::BoxFuture<'static, Result<Arc<Vec<u8>>, SnapshotError>> {
+        panic!("large lane unexpected")
+    };
+    let before = BLOB_INTENTS.with(|n| n.get());
+    let err = store
+        .hydrate_batches_with_body(&view, closure.files(), 1, 1, fetch(true), large)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, SnapshotErrorCode::DigestMismatch);
+    assert!(!store.is_complete().unwrap());
+    assert_eq!(BLOB_INTENTS.with(|n| n.get()), before + 1);
+    assert_eq!(
+        fs::read_dir(scope(&store).join(INTENTS)).unwrap().count(),
+        0
+    );
+    assert!(fs::read_dir(store.content_dir())
+        .unwrap()
+        .all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".tmp.")));
+    store
+        .hydrate_batches_with_body(&view, closure.files(), 1, 1, fetch(false), large)
+        .await
+        .unwrap();
+    assert!(store.is_complete().unwrap());
+    for (key, body) in &bodies {
+        let name = hex::encode(parse_digest(key).unwrap());
+        assert_eq!(fs::read(store.content_dir().join(name)).unwrap(), **body);
+    }
+    let after_repair = BLOB_INTENTS.with(|n| n.get());
+    assert_eq!(after_repair, before + 2);
+    let resumed = store
+        .hydrate_batches_with_body(&view, closure.files(), 1, 1, fetch(false), large)
+        .await
+        .unwrap();
+    assert_eq!(resumed.fetched, 0);
+    assert_eq!(BLOB_INTENTS.with(|n| n.get()), after_repair);
+}

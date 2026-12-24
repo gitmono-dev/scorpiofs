@@ -1867,8 +1867,15 @@ impl DurableStore {
                     let cache_budget = _transaction.2.clone();
                     async move {
                         let bytes = fetch_batch(batch.clone()).await?;
-                        let writer = CasBatchWriter::new(store, cache_budget)?;
-                        for f in &batch {
+                        let mut writer = CasBatchWriter::new(store, cache_budget)?;
+                        // Keep fetch and journal order unchanged. A largest-first
+                        // serial writer can reuse one durable, size-bounded
+                        // scratch declaration for all smaller managed objects.
+                        let mut order: Vec<_> = batch.iter().collect();
+                        if writer.budget.is_some() {
+                            order.sort_by_key(|f| std::cmp::Reverse(f.size));
+                        }
+                        for f in order {
                             let content = bytes.content(&f.content_digest).ok_or_else(|| {
                                 SnapshotError::new(
                                     SnapshotErrorCode::DigestMismatch,
@@ -3099,6 +3106,7 @@ fn blob_name(digest: &str) -> String {
 
 struct CasBatchWriter<'a> {
     store: &'a DurableStore,
+    admission: Option<super::cache_retention::WriteAdmission>,
     budget: Option<std::sync::Arc<super::cache_retention::HydrationBudget>>,
 }
 
@@ -3108,16 +3116,20 @@ impl<'a> CasBatchWriter<'a> {
         budget: Option<std::sync::Arc<super::cache_retention::HydrationBudget>>,
     ) -> Result<Self, SnapshotError> {
         create_dirs_durable(store.content_dir())?;
-        Ok(Self { store, budget })
+        Ok(Self {
+            store,
+            budget,
+            admission: None,
+        })
     }
 
-    fn write_one(self, file: &SnapshotFile, bytes: &[u8]) -> Result<(), SnapshotError> {
+    fn write_one(mut self, file: &SnapshotFile, bytes: &[u8]) -> Result<(), SnapshotError> {
         self.write(file, bytes)?;
         self.finish()
     }
 
     // Every caller has already checked the fetched owner's whole digest and size.
-    fn write(&self, object: &SnapshotFile, bytes: &[u8]) -> Result<(), SnapshotError> {
+    fn write(&mut self, object: &SnapshotFile, bytes: &[u8]) -> Result<(), SnapshotError> {
         let dir = self.store.content_dir();
         let name = blob_name(&object.content_digest);
         // A sibling may have finished during the HTTP request. Avoid even
@@ -3132,14 +3144,22 @@ impl<'a> CasBatchWriter<'a> {
         {
             return Ok(());
         }
-        let admission = super::cache_retention::WriteAdmission::begin_with_budget(
-            dir,
-            &name,
-            bytes.len() as u64,
-            self.budget.clone(),
-        )?;
+        let size = bytes.len() as u64;
+        let reused = match self.admission.as_mut() {
+            Some(previous) => previous.reserve_next_blob(dir, &name, size, self.budget.as_ref())?,
+            None => false,
+        };
+        if !reused {
+            self.admission = None;
+            self.admission = super::cache_retention::WriteAdmission::begin_with_budget(
+                dir,
+                &name,
+                size,
+                self.budget.clone(),
+            )?;
+        }
+        let admission = self.admission.as_ref();
         let temporary_path = admission
-            .as_ref()
             .map(|admission| admission.temporary_path())
             .unwrap_or_else(|| {
                 dir.join(format!(
