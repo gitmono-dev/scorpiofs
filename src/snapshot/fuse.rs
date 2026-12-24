@@ -153,6 +153,34 @@ struct State {
     namespace_scope: Option<String>,
 }
 
+impl State {
+    fn mounted(self) -> Arc<StdMutex<Self>> {
+        let stored = self.store_small.is_some() || self.store_ranges.is_some();
+        let cache = Arc::new(StdMutex::new(self));
+        if stored {
+            super::content::track_cache(&cache);
+        }
+        cache
+    }
+}
+
+impl super::content_reclaim::Discardable for StdMutex<State> {
+    fn discard_idle(&self) {
+        // A request or a kernel reply may still own these bytes. Only
+        // dropping the last owner releases its reservation. Never remove
+        // namespace entries or any other view's proof or durable pin.
+        let Ok(mut state) = self.try_lock() else {
+            return;
+        };
+        if let Some(cache) = &mut state.store_small {
+            cache.discard_idle();
+        }
+        if let Some(cache) = &mut state.store_ranges {
+            cache.ranges.discard_idle();
+        }
+    }
+}
+
 struct LocalCasScope {
     budget: Arc<ContentBudget>,
     workers: Arc<CasReadScope>,
@@ -344,7 +372,7 @@ pub struct Mst2Fuse {
     shared_objects: Option<Arc<SharedObjects>>,
     /// Retained for all reads of one local mount; no reader or wire fallback.
     local_cas: Option<LocalCasScope>,
-    state: StdMutex<State>,
+    state: Arc<StdMutex<State>>,
     metadata_limits: MetadataProofLimits,
     directory_loads: Arc<StdMutex<HashMap<Inode, Arc<DirectoryLoadGate>>>>,
 }
@@ -515,7 +543,8 @@ impl Mst2Fuse {
         let budget = ContentBudget::new(ContentBudgetLimits::default());
         let small = StoreSmallCache::new(&budget)?;
         let workers = budget.cas_workers();
-        self.state.get_mut().unwrap().store_small = Some(small);
+        self.state.lock().unwrap().store_small = Some(small);
+        super::content::track_cache(&self.state);
         self.local_cas = Some(LocalCasScope {
             budget,
             workers,
@@ -526,7 +555,7 @@ impl Mst2Fuse {
 
     // Called only after a public constructor's completed fixed-SID JSON
     // manifest walk. Raw metadata builders cannot mint this online binding.
-    fn with_online_paths(mut self) -> std::result::Result<Self, SnapshotError> {
+    fn with_online_paths(self) -> std::result::Result<Self, SnapshotError> {
         let reader = self.reader.as_ref().ok_or_else(|| {
             SnapshotError::new(
                 SnapshotErrorCode::Internal,
@@ -541,7 +570,7 @@ impl Mst2Fuse {
         }
         reader.local_lease_status()?;
         let cache = OnlineFuseCache::new(reader)?;
-        let state = self.state.get_mut().unwrap();
+        let mut state = self.state.lock().unwrap();
         for node in state.nodes.values_mut() {
             if let Node::File(file) = node {
                 file.online_file = Some(OnlineSnapshotFile::from_manifest_file(
@@ -557,6 +586,7 @@ impl Mst2Fuse {
         }
         reader.local_lease_status()?;
         state.online = Some(cache);
+        drop(state);
         Ok(self)
     }
 
@@ -670,7 +700,7 @@ impl Mst2Fuse {
             scope_pages,
             async_hints: false,
             local_cas: None,
-            state: StdMutex::new(state),
+            state: state.mounted(),
             metadata_limits,
             directory_loads: Arc::new(StdMutex::new(HashMap::new())),
         };
@@ -1165,7 +1195,7 @@ impl Mst2Fuse {
             async_hints: false,
             shared_objects: None,
             local_cas: None,
-            state: StdMutex::new(state),
+            state: state.mounted(),
             metadata_limits: MetadataProofLimits::default(),
             directory_loads: Arc::new(StdMutex::new(HashMap::new())),
         })
@@ -1270,7 +1300,7 @@ impl Mst2Fuse {
             async_hints: false,
             shared_objects: None,
             local_cas: None,
-            state: StdMutex::new(state),
+            state: state.mounted(),
             metadata_limits: MetadataProofLimits::default(),
             directory_loads: Arc::new(StdMutex::new(HashMap::new())),
         })

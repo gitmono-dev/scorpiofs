@@ -18,6 +18,7 @@ pub mod client;
 pub mod closure;
 mod content;
 mod content_profile;
+mod content_reclaim;
 pub mod coordinator;
 mod descriptor_wire;
 mod directory;

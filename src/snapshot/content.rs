@@ -66,6 +66,7 @@ pub struct ContentBudgetUsage {
 }
 
 struct ProcessBudget {
+    caches: super::content_reclaim::Reclaimer,
     output: Arc<Semaphore>,
     construction: Arc<Semaphore>,
 }
@@ -73,9 +74,14 @@ struct ProcessBudget {
 fn process_budget() -> &'static ProcessBudget {
     static BUDGET: OnceLock<ProcessBudget> = OnceLock::new();
     BUDGET.get_or_init(|| ProcessBudget {
+        caches: Default::default(),
         output: Arc::new(Semaphore::new(PROCESS_OUTPUT_BYTES / CREDIT)),
         construction: Arc::new(Semaphore::new(PROCESS_CONSTRUCTION_BYTES / CREDIT)),
     })
+}
+
+pub(super) fn track_cache<T: super::content_reclaim::Discardable + 'static>(cache: &Arc<T>) {
+    process_budget().caches.track(cache)
 }
 
 pub(crate) struct ContentBudget {
@@ -191,9 +197,19 @@ impl Reservation {
             .clone()
             .try_acquire_many_owned(credits)
             .map_err(|_| capacity_limit())?;
-        let global = global
-            .clone()
-            .try_acquire_many_owned(credits)
+        // Output caches hold ordinary paid owners. Do not let old views
+        // turn a clean mmap page fault in a new workspace into SIGBUS.
+        // Never alter local limits, construction limits, or issued permits.
+        let reserve = || global.clone().try_acquire_many_owned(credits);
+        let global = reserve()
+            .or_else(|error| {
+                let process = process_budget();
+                if !Arc::ptr_eq(global, &process.output) {
+                    return Err(error);
+                }
+                process.caches.make_room(global, credits as usize);
+                reserve()
+            })
             .map_err(|_| capacity_limit())?;
         Ok(Self {
             _local: local,

@@ -106,6 +106,12 @@ impl StoreSmallCache {
         })
     }
 
+    pub(super) fn discard_idle(&mut self) {
+        self.entries.clear();
+        self.retained_bytes = 0;
+        self.clock = 0;
+    }
+
     fn remove(&mut self, index: usize) -> Entry {
         let entry = self.entries.swap_remove(index);
         self.retained_bytes -= entry.content.len();
