@@ -1170,30 +1170,40 @@ mod retry_classification_tests {
 
     #[tokio::test]
     async fn retryable_status_with_truncated_body_keeps_bounded_status_retry() {
-        let requests = Arc::new(AtomicUsize::new(0));
-        let (base, task) = server(Arc::clone(&requests), |number| {
-            if number == 1 {
-                // The declared length exceeds the bytes delivered. Reqwest
-                // must report a body-read error before any envelope exists.
-                Response::builder()
-                    .status(StatusCode::BAD_GATEWAY)
-                    .header("content-length", "1024")
-                    .body(axum::body::Body::from("truncated"))
-                    .unwrap()
-            } else {
-                StatusCode::NO_CONTENT.into_response()
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        // A sized Axum body with a contradictory Content-Length can panic in
+        // debug builds or leave an HTTP/1.1 connection open in release. Send
+        // the exact bytes and EOF so the client really sees a short body.
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let replies: [&[u8]; 2] = [
+                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 1024\r\nConnection: close\r\n\r\ntruncated",
+                b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+            ];
+            for reply in replies {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = BufReader::new(&mut stream).lines();
+                assert_eq!(
+                    request.next_line().await.unwrap().unwrap(),
+                    "GET /probe HTTP/1.1"
+                );
+                while !request.next_line().await.unwrap().unwrap().is_empty() {}
+                stream.write_all(reply).await.unwrap();
+                stream.shutdown().await.unwrap();
             }
-        })
-        .await;
+        });
         let client = Mst2Client::new(base.clone());
         let response = client
             .send_retrying(client.http.get(format!("{base}/probe")))
             .await
             .expect("retry succeeds after a transient body read failure");
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        task.await.unwrap();
         assert_eq!(client.retry_count(), 1);
-        task.abort();
     }
 
     #[tokio::test]
