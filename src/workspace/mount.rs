@@ -159,6 +159,21 @@ impl WorkspaceMount {
         self.fence().seal().await
     }
 
+    async fn detach_remaining_mount(&self) -> std::io::Result<()> {
+        // An external detach makes fusermount3 -u fail. Do not ask it to
+        // detach an already exposed plain directory again. Require a known
+        // mounted generation, its exact original inode and a fresh kernel
+        // check. The fence, worker drain and final private-path checks still
+        // run before the owner can retire.
+        #[cfg(target_os = "linux")]
+        if self.mounted_identity.is_some()
+            && plain_mountpoint_visible(self.mountpoint.clone(), self.plain_identity).await?
+        {
+            return Ok(());
+        }
+        fuse_platform::unmount_path(&self.mountpoint, true).await
+    }
+
     /// End all native capabilities before a final dirty check or any removal.
     /// Every error and cancellation keeps this owner and its retry obligation.
     pub(crate) async fn unmount(&mut self) -> std::io::Result<()> {
@@ -181,10 +196,10 @@ impl WorkspaceMount {
             self.retry_unmount = true;
             match tokio::time::timeout(Duration::from_millis(1200), handle.unmount()).await {
                 Ok(Ok(())) => Ok(()),
-                Ok(Err(_)) | Err(_) => fuse_platform::unmount_path(&self.mountpoint, true).await,
+                Ok(Err(_)) | Err(_) => self.detach_remaining_mount().await,
             }
         } else if self.retry_unmount {
-            fuse_platform::unmount_path(&self.mountpoint, true).await
+            self.detach_remaining_mount().await
         } else {
             Ok(())
         };
@@ -225,6 +240,12 @@ async fn probe_mount_root(
     .map_err(std::io::Error::other)?
 }
 
+#[cfg(target_os = "linux")]
+async fn plain_mountpoint_visible(path: PathBuf, original: (u64, u64)) -> std::io::Result<bool> {
+    let plain = probe_mount_root(path, |p| kernel_mount_present(p).map(|live| !live)).await?;
+    Ok(plain == Some(original))
+}
+
 fn kernel_mount_present(path: &Path) -> std::io::Result<bool> {
     #[cfg(target_os = "linux")]
     {
@@ -251,6 +272,26 @@ fn kernel_mount_present(path: &Path) -> std::io::Result<bool> {
 mod tests {
     use super::probe_mount_root;
     use std::{io, os::unix::fs::MetadataExt};
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn detached_mount_requires_the_original_plain_directory() {
+        let base = tempfile::tempdir().unwrap();
+        let path = base.path().join("mount");
+        std::fs::create_dir(&path).unwrap();
+        let meta = path.metadata().unwrap();
+        let inode = (meta.dev(), meta.ino());
+        let check = || super::plain_mountpoint_visible(path.clone(), inode);
+        assert!(check().await.unwrap());
+        let old = base.path().join("old");
+        std::fs::rename(&path, &old).unwrap();
+        assert!(!check().await.unwrap());
+        std::fs::create_dir(&path).unwrap();
+        assert!(!check().await.unwrap());
+        std::fs::remove_dir(&path).unwrap();
+        std::os::unix::fs::symlink(&old, &path).unwrap();
+        assert!(check().await.is_err());
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn mount_probe_keeps_the_fuse_dispatcher_available() {

@@ -1363,7 +1363,12 @@ async fn explicit_snapshot_mounts_keep_old_handles_and_dirty_upper_on_shutdown()
         .send()
         .await
         .unwrap();
-    assert_eq!(retired.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        retired.status(),
+        StatusCode::NO_CONTENT,
+        "destroy after external unmount: {}",
+        retired.text().await.unwrap()
+    );
     let fourth: Value = client
         .post(format!("{}/v3/workspaces", launcher.base))
         .json(&json!({"target":{"kind":"latest"},"scope":"/project","delivery":"lazy","upper_policy":"private"}))
