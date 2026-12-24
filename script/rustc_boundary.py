@@ -133,7 +133,7 @@ def compile_code(plan, work, output, code):
     return dict(status=status, key=key)
 
 
-def bridge(plan, work, driver, receipt, output):
+def bridge(plan, work, driver, receipt, output, *public):
     dep = read(receipt)
     need(dep["name"] == driver.name, "wrong driver name")
     # All source visible to this pass is shared. It type-checks against the real
@@ -146,6 +146,15 @@ def bridge(plan, work, driver, receipt, output):
     )
     (work / "bridge.rs").write_text(bridge)
     args = list(plan["argv"])
+    if public:
+        from stage1_public import rebind
+
+        command, *archives = public
+        # The launcher checks the real driver and has its own --extern
+        # arguments. Never let these resolve to the pre-fork Cargo seed.
+        args = rebind(
+            args, read(command)["dependencies"], [p.absolute() for p in archives], ".rlib", work
+        )
     args[args.index("compiler/rustc/src/main.rs")] = str(work / "bridge.rs")
     args[args.index("--out-dir") + 1] = str(work)
     (pos,) = [i for i, x in enumerate(args) if x.startswith("incremental=")]
@@ -351,7 +360,7 @@ def main():
         if role == "hook":
             record = private(plan, work, paths[0])
         elif role == "bridge":
-            record = bridge(plan, work, *paths)
+            record = bridge(plan, work, paths[0], paths[1], paths[-1], *paths[2:-1])
         elif role == "link":
             record = link(plan, work, *paths)
         elif role == "activate":

@@ -17,8 +17,8 @@ import build_action as action
 from crate_session import RustcSession, StrippedLibrary, CrateStore
 
 
-def driver(plan, key, lib, receipt):
-    """Run one locked Cargo producer. Publish a real Buck2 library artifact."""
+def driver(plan, key, lib, receipt, *public):
+    """Publish one driver using the validated Cargo or Buck2 producer."""
     recipe = dict(plan["recipe"])
     store = CrateStore(Path(plan["cache"]), plan["scope"], plan["platform"])
     session = RustcSession(store, Path(recipe.pop("src")), Path(recipe.pop("out")), **recipe)
@@ -32,22 +32,61 @@ def driver(plan, key, lib, receipt):
     ):
         raise ValueError("invalid stage1 producer")
     session.driver.verify()
-    # Cargo may report a fresh output after a Buck daemon restart. Require
-    # the requested library to be among this invocation's reported artifacts.
-    with tempfile.TemporaryFile() as log:
-        subprocess.run(
-            session.producer, cwd=session.src, env=session.producer_env, stdout=log, check=True
+    if public:
+        from stage1_public import compile_public
+
+        command, *archives = public
+        job = json.loads(command.read_bytes())
+        if (
+            not plan.get("buck_public")
+            or job["profile"] != plan["buck_public"]
+            or job["env"]["PWD"] != str(session.src)
+            or not session.library.parents[4].is_mount()
+        ):
+            raise ValueError("expected an isolated Buck2 link")
+        if "cache_root" in job:
+            release = session.library.parents[4]
+            # Only the generation recreated by link_scratch belongs to tmpfs.
+            # Other directories in release may still be bound from the seed.
+            if session.library.stat().st_dev != release.stat().st_dev or not any(
+                row.split()[4] == str(release) and " - tmpfs " in row
+                for row in Path("/proc/self/mountinfo").read_text().splitlines()
+            ):
+                raise ValueError("cached links require a private tmpfs generation")
+        event = compile_public(
+            job,
+            archives,
+            session.library,
+            Path(__file__).resolve().parent,
+            driver=True,
+            source=key,
         )
-        log.seek(0)
-        reported = False
-        for line in log:
-            event = json.loads(line)
-            if event.get("reason") == "compiler-artifact":
-                if event["target"]["name"] == "rustc_driver":
-                    reported |= any(Path(f).samefile(session.library) for f in event["filenames"])
-                sys.stdout.buffer.write(line)
-    if not reported:
-        raise ValueError("Cargo did not report the requested driver")
+        print(json.dumps(event), flush=True)
+    elif plan.get("buck_public"):
+        raise ValueError("missing public artifacts")
+    else:
+        # Cargo may report a fresh output after a Buck daemon restart. Require
+        # the requested library to be among this invocation's reported artifacts.
+        with tempfile.TemporaryFile() as log:
+            subprocess.run(
+                session.producer,
+                cwd=session.src,
+                env=session.producer_env,
+                stdout=log,
+                check=True,
+            )
+            log.seek(0)
+            reported = False
+            for line in log:
+                event = json.loads(line)
+                if event.get("reason") == "compiler-artifact":
+                    if event["target"]["name"] == "rustc_driver":
+                        reported |= any(
+                            Path(f).samefile(session.library) for f in event["filenames"]
+                        )
+                    sys.stdout.buffer.write(line)
+        if not reported:
+            raise ValueError("Cargo did not report the requested driver")
     if session.check_tools() != session.pins:
         raise ValueError("driver tools changed")
     if session.leaf.read_bytes() != session.clean:

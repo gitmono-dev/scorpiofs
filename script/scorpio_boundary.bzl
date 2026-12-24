@@ -25,7 +25,8 @@ def _factor(ctx):
         cmd.add(cmd_args(hidden = ctx.attrs.modules + extra))
         ctx.actions.run(cmd,category = "scorpio_" + role, identifier = ident,local_only = True)
     bridge = ctx.actions.declare_output("bridge.json")
-    invoke("bridge",plan,[driver.lib,driver.receipt,bridge.as_output()],"public")
+    invoke("bridge", plan, [driver.lib, driver.receipt] + driver.imports + [bridge.as_output()],
+           "public", driver.sidecars)
     verify = [driver.lib,driver.receipt,bridge]
     files = {}
     bundles = []
@@ -71,7 +72,7 @@ _member = rule(impl = _member_impl, attrs = {
     "member": attrs.string(),
 })
 
-def scorpio_boundary_group(name,units,library,members,mode = "project",driver_runner = "stage1_action.py", packed = False, cohort = False, live = False):
+def scorpio_boundary_group(name,units,library,members,mode = "project",driver_runner = "stage1_action.py", packed = False, cohort = False, live = False, public = None):
     if live and (not cohort or mode != "project"):
         fail("live output needs an exclusive projected cohort")
     if cohort and (packed or mode == "direct"):
@@ -83,12 +84,12 @@ def scorpio_boundary_group(name,units,library,members,mode = "project",driver_ru
         library = library + ".zst"
         driver_runner = packer
     scorpio_stage1_graph(name = name, units = units, library = library,
-                         members = {},runner = driver_runner, live = live)
+                         members = {},runner = driver_runner, live = live, public = public)
     group = name + "__boundary"
     _boundary(name = group, driver = ":" + name + "__driver", members = members,
               mode = mode, runner = "rustc_boundary.py", packer = packer, plan = "public.json",
               cohort = "rustc_cohort.py" if cohort else None, policy = "admission.json" if cohort else None,
-              modules = (["rustc_layout.py","rustc_typed.py"] if cohort else []) + ["build_action.py","demand_elf.py","stage1_hook.py","stage1_driver.py",
+              modules = (["stage1_public.py", "rustc_frontier.py", "stage1_units.py"] if public != None else []) + (["rustc_layout.py","rustc_typed.py"] if cohort else []) + ["build_action.py","demand_elf.py","stage1_hook.py","stage1_driver.py",
                          "stage1_action.py","crate_session.py","crate_chunks.py","capture_rust_link.py"])
     for member in members:
         _member(name = name + "-" + member, group = ":" + group, member = member)

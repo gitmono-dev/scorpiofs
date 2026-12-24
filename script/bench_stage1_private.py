@@ -88,6 +88,9 @@ def measure(lifetime):
         raise SystemExit(
             "Run from a disposable, prepared VM lab: bench_stage1_private.py {old|new} LABEL FIRST LAST"
         )
+    public = os.environ.get("SCORPIO_PUBLIC", "cargo")
+    if public not in ("cargo", "buck2"):
+        raise ValueError("unknown public producer")
     strategy = os.environ.get("SCORPIO_BOUNDARY", "")
     assisted = strategy in ("adaptive", "proof", "exact", "cells")
     mode = ("audit" if strategy == "proof" else "project") if assisted else strategy
@@ -117,7 +120,10 @@ def measure(lifetime):
         "rustc_main" + x.split("=", 1)[1] for x in args if x.startswith("extra-filename=")
     ]
     leaf = "compiler/rustc/src/main.rs"
-    wts = [root / "lab/wt" / str(i) for i in range(16)]
+    trees = os.environ.get("SCORPIO_STAGE1_TREES", "wt")
+    if trees not in ("wt", "layout/wt"):
+        raise ValueError("unknown source layout")
+    wts = [root / "lab" / trees / str(i) for i in range(16)]
     history = read(P(__file__).with_name("fixtures") / "stage1-chain.json")
     assert (
         len(history) == 21
@@ -127,16 +133,30 @@ def measure(lifetime):
         ).splitlines()
     )
     assert len({p.resolve(strict=True) for p in [src, *wts]}) == 17
-    for p in [src, *wts]:
+
+    def validate_checkout(p):
         assert P(git(p, "rev-parse", "--show-toplevel")) == p and (p / ".git").is_file()
         assert not set(git(p, "ls-files", "--others").splitlines()) - {".scorpio-compiler-tree"}
         assert not (p / ".scorpio-compiler-tree").is_symlink()
         git(p, "diff", "--quiet", "HEAD")
+
+    # Verify the entire checkout, including untracked paths. Keep concurrency
+    # bounded even for FUSE source views.
+    with ThreadPoolExecutor(6) as pool:
+        list(pool.map(validate_checkout, [src, *wts]))
+    arm, label, a, b = sys.argv[1:]
+    layout = None
+    phase = os.environ.get("SCORPIO_STAGE1_PHASE_IO", "off")
+    if phase not in ("off", "drain"):
+        raise ValueError("unknown IO accounting mode")
+    if os.environ.get("SCORPIO_STAGE1_INDEX"):
+        from stage1_checkout import IndexLayout
+
+        layout = IndexLayout([src, *wts], os.environ["SCORPIO_STAGE1_INDEX"], first=int(a) == 0)
     order = resolve(read(root / "units.json"), src)
     cg = P("/sys/fs/cgroup") / P("/proc/self/cgroup").read_text().strip().split("::")[
         -1
     ].lstrip("/")
-    arm, label, a, b = sys.argv[1:]
     assert not strategy or arm == "new"
     assert arm in ("old", "new") and re.fullmatch("[a-zA-Z0-9]+", label)
     assert 0 <= int(a) <= int(b) <= 20 and label != "wt"
@@ -223,6 +243,14 @@ def measure(lifetime):
                 (cell / f).write_bytes(original)
             else:
                 shutil.copyfile(repo / "script" / f, cell / f)
+        if public == "buck2":
+            for f in [
+                "stage1_public.py",
+                "stage1_object.py",
+                "stage1_units.py",
+                "rustc_frontier.py",
+            ]:
+                shutil.copyfile(repo / "script" / f, cell / f)
         if packed:
             shutil.copyfile(repo / "script/stage1_packed.py", cell / "stage1_packed.py")
         if assisted:
@@ -284,7 +312,7 @@ def measure(lifetime):
         )
         return clean.replace(old, text + old), marker + "\n"
 
-    def buildfile(units):
+    def buildfile(units, requests=None):
         members = {str(j): labels[j] + ".json" for j in range(16)}
         if split:
             return (
@@ -299,6 +327,7 @@ def measure(lifetime):
                 + ",cohort="
                 + repr(assisted)
                 + (",live=True" if live_mib else "")
+                + (",public=" + repr(requests) if requests is not None else "")
                 + ",packed="
                 + repr(packed)
                 + ")\n"
@@ -345,6 +374,23 @@ def measure(lifetime):
     if window_mib and (int(a) not in (0, 1) or int(a) == 0 and int(b) != 0):
         raise ValueError("must split warm-up from an isolated replay")
     live_mib = int(os.environ.get("SCORPIO_LIVE_DRIVER_MIB", "0")) if int(a) > 0 else 0
+    # Wave zero verifies the unmodified Cargo seed. Activation of the
+    # public Buck2 graph is charged to the first measured round.
+    link_mode = os.environ.get("SCORPIO_PUBLIC_LINKS", "off")
+    if link_mode not in ("exact", "off") or (
+        link_mode == "exact"
+        and (public != "buck2" or not os.environ.get("SCORPIO_PUBLIC_CACHE"))
+    ):
+        raise ValueError("exact link reuse requires a scoped Buck2 cache")
+    native = public == "buck2" and int(a) > 0
+    graph = None
+    if native and (
+        strategy != "adaptive"
+        or int(a) != 1
+        or os.environ.get("SCORPIO_LINK_SCRATCH") != "yes"
+        or read(work / "0.json")["dirty"] != ["rustc_driver"]
+    ):
+        raise ValueError("Buck2 public actions require a fresh, exclusive driver-only warm-up")
     isolation = "privategraph"
     live = None
     if live_mib:
@@ -379,6 +425,8 @@ def measure(lifetime):
         resources = activity(cg)
         disk = stats()
         start = mono()
+        if layout and not i:
+            layout.initialize()
         if i == 1 and live_mib:
             live = LiveDriver(work, live_mib, os.environ.get("SCORPIO_PARENT_MNT"))
             lifetime.callback(live.close)
@@ -399,7 +447,37 @@ def measure(lifetime):
 
             if index is None:
                 inc = P(env["CARGO_TARGET_DIR"]) / host / "release/incremental"
-                index = Frontier(src, lib, read(root / "units.json"), order, inc, env)
+                index = Frontier(
+                    src,
+                    lib,
+                    read(root / "units.json"),
+                    order,
+                    inc,
+                    env,
+                    buck_out=cell / "buck-out" if native else None,
+                )
+                if native:
+                    from stage1_catalog import PublicGraph
+
+                    shared = None
+                    if os.environ.get("SCORPIO_PUBLIC_CACHE"):
+                        shared = (
+                            P(os.environ["SCORPIO_PUBLIC_CACHE"]),
+                            os.environ["SCORPIO_PUBLIC_SCOPE"],
+                            os.environ["SCORPIO_PUBLIC_EPOCH"],
+                        )
+                    graph = PublicGraph(
+                        root / "public.trace",
+                        cell,
+                        src,
+                        lib,
+                        env,
+                        index,
+                        platform,
+                        history[0],
+                        cache=shared,
+                        links=link_mode == "exact",
+                    )
                 save(work / "frontier.json", index.summary)
                 if window_mib:
                     from stage1_window import Window
@@ -427,7 +505,8 @@ def measure(lifetime):
         )
         (src / mainname).write_text(projection)
         nodes = graph_inputs(src, rev, order, platform) if arm == "new" else []
-        rule = buildfile(nodes)
+        requests = graph.request(rev, changed) if graph is not None else None
+        rule = buildfile(nodes, requests)
         if not (cell / "BUCK").exists() or (cell / "BUCK").read_text() != rule:
             (cell / "BUCK").write_text(rule)
         if arm == "new":
@@ -438,6 +517,8 @@ def measure(lifetime):
                 platform=platform,
                 root=nodes[-1][1],
             )
+            if graph is not None:
+                driver_plan["buck_public"] = graph.profile
             if packed:
                 driver_plan.update(instrument=True, zstd_sha256=codec_sha)
             save(cell / "driver.json", driver_plan)
@@ -524,9 +605,19 @@ def measure(lifetime):
         ]
         if arm == "new":
             cmd.append("//:wt__driver")
+        index_bytes = layout.measure() if layout else None
+        if phase == "drain":
+            # Deliberately add one barrier in FS experiments only. This
+            # includes checkout, upper changes, graph and session setup.
+            os.sync()
+            prepared_io = stats()
         before = {f: f.stat().st_mtime_ns for f in logs.iterdir()}
         go = mono()
-        monitor = Observation(logs, index, live.pool) if live is not None else nullcontext()
+        monitor = (
+            Observation(logs, index, live.pool)
+            if live is not None and not native
+            else nullcontext()
+        )
         with monitor as watch, (work / (str(i) + ".err")).open("w") as f:
             stdout = sp.check_output(cmd, cwd=cell, text=True, stderr=f)
         built = mono()
@@ -611,6 +702,20 @@ def measure(lifetime):
                     events.append(e)
                 if e.get("reason") == "compiler-artifact":
                     (fresh if e["fresh"] else dirty).append(e["target"]["name"])
+        restored = set()
+        if native:
+            if dirty or fresh:
+                raise ValueError("unexpected Cargo compiler event")
+            materialized = graph.validate(events, index, "driver" in executed)
+            restored = {
+                e["name"]
+                for e in events
+                if e["event"] == "buck_public" and e["cache"] == "restored"
+            }
+            dirty = sorted(set(materialized) - restored)
+            if git(src, "rev-parse", "HEAD") != rev:
+                raise ValueError("source changed during execution")
+            git(src, "diff-files", "--quiet", "--ignore-submodules=all")
         ruling = None
         if assisted:
             screens = [e for e in events if e["event"] == "screen"]
@@ -622,6 +727,8 @@ def measure(lifetime):
         if index is not None:
             source = watch if watch is not None else index
             observation = source.finish(dirty, fresh, "driver" in executed)
+            if native:
+                graph.validate(events, index, "driver" in executed)
             if window is not None:
                 window.end(placement, dirty, i == int(b))
         output_state = None
@@ -629,15 +736,31 @@ def measure(lifetime):
             output_state = live.complete(
                 ready[0][3], receipts[0]["dependency"]["sha256"], i == int(b)
             )
-            output_state["overlapped_ns"] = watch.elapsed
+            output_state["overlapped_ns"] = watch.elapsed if watch is not None else 0
+        if layout and i == int(b):
+            layout.verify()
         checked = mono() if assisted else validated
+        io_parts = None
+        if phase == "drain":
+            pre_sync = stats()
         os.sync()
         end = mono()
         delta = difference(activity(cg), resources)
         io = [x - y for x, y in zip(stats(), disk)]
+        if phase == "drain":
+            points = [disk, prepared_io, pre_sync, [x + y for x, y in zip(io, disk)]]
+            io_parts = {
+                k: [y - x for x, y in zip(u, v)]
+                for k, u, v in zip(("prepare", "run", "sync"), points, points[1:])
+            }
         key = receipts[0]["dependency"]["sha256"]
         result = dict(
             schedule=schedule,
+            index_bytes=index_bytes,
+            io_parts=io_parts,
+            producer="buck2" if native else "cargo",
+            public_units=len(graph.active) if native else None,
+            public_restored=sorted(restored),
             packed_size=dep["packed_size"] if packed else None,
             activity=delta,
             strategy=strategy,

@@ -39,11 +39,12 @@ def _path(raw):
     return Path(os.path.normpath(raw))
 
 
-def records(dfile, src, env=None):
+def records(dfile, src, env=None, *, buck_out=None, staged=None):
     """Only the pinned profile's single-line, unescaped binary dep-info form."""
-    if identity(dfile)[-1] > 4 * MIB:
+    reader = dfile if staged is None else staged
+    if identity(reader)[-1] > 4 * MIB:
         raise ValueError("unexpected dependency record")
-    rows = dfile.read_text().splitlines()
+    rows = reader.read_text().splitlines()
     if not rows or not rows[0].startswith(str(dfile) + ": "):
         raise ValueError("unhandled dep-info or environment dependency")
     for note in rows:
@@ -63,8 +64,9 @@ def records(dfile, src, env=None):
         if p.is_absolute():
             if p.is_relative_to(src):
                 p = p.relative_to(src)
-            elif p.suffix in (".rlib", ".rmeta", ".so") and p.is_relative_to(
-                src.parent / "out"
+            elif p.suffix in (".rlib", ".rmeta", ".so") and (
+                p.is_relative_to(src.parent / "out")
+                or (buck_out is not None and p.is_relative_to(buck_out))
             ):
                 externs.add(p)
                 continue
@@ -157,9 +159,9 @@ class Evidence:
     dynamic: bool
 
 
-def inspect(src, lib, units, order, env, memo):
+def inspect(src, lib, units, order, env, memo, buck_out=None):
     """Anchor all sidecars in the active driver, never pick the newest *.d."""
-    _, externs = records(side(lib), src, env)
+    _, externs = records(side(lib), src, env, buck_out=buck_out)
     bins = defaultdict(set)
     for file in externs:
         match = ARTIFACT.fullmatch(file.name)
@@ -196,7 +198,7 @@ def inspect(src, lib, units, order, env, memo):
             (dep,) = bins[name]
             tag = identity(dep)
             if dep not in memo or memo[dep][0] != tag:
-                memo[dep] = (tag, records(dep, src, env))
+                memo[dep] = (tag, records(dep, src, env, buck_out=buck_out))
             sources, used = memo[dep][1]
             if str(_path(row["src_path"]).relative_to(src)) not in sources:
                 raise ValueError("different source root")
@@ -272,8 +274,8 @@ def catalog(data, denied):
 
 
 class Frontier:
-    def __init__(self, src, lib, units, order, inc, env):
-        self.args = (src, lib, units, order, dict(env), {})
+    def __init__(self, src, lib, units, order, inc, env, *, buck_out=None):
+        self.args = (src, lib, units, order, dict(env), {}, buck_out)
         self.inc = inc
         self._refresh()
 
