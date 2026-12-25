@@ -2,15 +2,16 @@
 //! its own file from its own authenticated directory. No Arc to a proof,
 //! lease or inode is ever placed in this table.
 
-use crate::snapshot::{
-    content::{BudgetClass, ContentBudget, Reservation},
-    SnapshotFile,
-};
 use std::{
     collections::hash_map::RandomState,
     hash::BuildHasher,
     mem::size_of,
     sync::{Arc, Mutex, OnceLock, Weak},
+};
+
+use crate::snapshot::{
+    content::{BudgetClass, ContentBudget, Reservation},
+    SnapshotFile,
 };
 
 const WAYS: usize = 4;

@@ -1346,6 +1346,10 @@ pub(super) fn record_blob_intent(directory: &Path) {
 #[tokio::test]
 async fn managed_batches_reuse_one_intent_without_reusing_an_inode_or_a_proof() {
     use std::collections::HashMap;
+
+    use futures::future::BoxFuture;
+
+    type BatchResult = Result<HashMap<String, Arc<Vec<u8>>>, SnapshotError>;
     let temp = canonical_retention_tempdir();
     let files: &[(&str, &[u8])] = &[
         ("a", b"zero"),
@@ -1372,15 +1376,12 @@ async fn managed_batches_reuse_one_intent_without_reusing_an_inode_or_a_proof() 
         if corrupt {
             bodies.insert(durable::digest_of(b"x"), Arc::new(b"y".to_vec()));
         }
-        move |_: Vec<crate::snapshot::SnapshotFile>| -> futures::future::BoxFuture<
-            'static,
-            Result<HashMap<String, Arc<Vec<u8>>>, SnapshotError>,
-        > {
+        move |_: Vec<crate::snapshot::SnapshotFile>| -> BoxFuture<'static, BatchResult> {
             let result = bodies.clone();
             Box::pin(async move { Ok(result) })
         }
     };
-    let large = |_| -> futures::future::BoxFuture<'static, Result<Arc<Vec<u8>>, SnapshotError>> {
+    let large = |_| -> BoxFuture<'static, Result<Arc<Vec<u8>>, SnapshotError>> {
         panic!("large lane unexpected")
     };
     let before = BLOB_INTENTS.with(|n| n.get());

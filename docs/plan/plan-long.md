@@ -45,7 +45,7 @@
 
 ## 当前能力快照（2026-12-09）
 
-核对基线：`scorpiofs` `main` @ `326e48b52e3f3776518c7648415a2d4cae3c82ab`（crate 版本 `0.4.1`，`2026-11-23` 提交）。
+核对基线：`scorpiofs` `main` @ `c0d63895bd4c29fb0d579a3ece11a0786e2a23bc`（crate 版本 `0.4.1`；`plan-long.md` 由 `c0d6389` 建立）。
 
 - **近期已落地演进（自 `790f2362` 起 `+11` 提交）：**
   - V3 工作区接纳阶段延迟根树校验（deferred lazy root proof，`e1c59a8`）。
@@ -57,6 +57,8 @@
   3. `src/snapshot/secure_fs.rs:21-120` 常规打开/创建/截断辅助（`open_regular` 等）仅对叶子路径设 `O_NOFOLLOW`，尚未统一采用同文件 `prepare_current_regular`（`179-234` 行）已实现的逐级父目录 `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` 锚定遍历。
   4. `src/server/mod.rs:92-116` Linux `allow_other(true)` FUSE 挂载未显式声明 `nodev`/`nosuid` 且缺少 `/dev/fuse` 等句柄的 `FD_CLOEXEC` 验证；挂载异常断开后缺少有界指数退避自愈与断路上限。
   5. `src/snapshot/cache_retention.rs` 仅按配额/容量条目数回收，缺少宿主机剩余磁盘绝对空间下限与滞回控制；`src/snapshot/fuse.rs:168-237` 等路径还存在缓存命名空间隔离、停机有界 flush 与 ABA/损坏元数据边界增强空间。
+
+**2026-12-21 全栈竞品审计增补判据（每编号 ≤2）：** `FS-01` 挂载恢复/重连采用有界异步指数退避，连续失败达上限进入显式不可用终态并清理/卸载，注入假 `/dev/fuse` 断开/超时单测稳定；`FS-02` 控制面默认环回且非环回启动告警，`Mst2Client` 仅允许 `https://` 或显式环回 `http://`，`secure_fs` 逐级 `O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC` 锚定并拒绝中间目录 symlink 替换，Linux `allow_other` 显式 `nodev`/`nosuid` 且 `FD_CLOEXEC` 有测试；`FS-03` 增加宿主机可用磁盘绝对下限/滞回，单飞缓存键含稳定租户/命名空间维度，停机有序 flush drain 有界，`DirectoryLoadGate` 防 ABA 与损坏元页返回结构化错误。竞品参照：sapling（FUSE atomic/RPC bound/takeover/recovery retry）、lore（FUSE internal host/packfile retry/prefetch）、dolt（symlink resolution）、go-git（leading symlink/path policy/commondir）、lakeFS（SSRF/TierFS namespace）。
 
 ---
 
@@ -188,5 +190,6 @@
 
 | 日期 | 范围与基线 | 结果摘要 |
 |---|---|---|
+| 2026-12-21 | 首次中央全栈竞品审计（五服务对齐；`scorpiofs` @ `c0d6389`，`0.4.1`；42 Git 仓 + 4 网页；22 ff / 17 up-to-date / 3 blocked-diverged） | 核对 `FS-01/02/03` 缺口仍成立；增补恢复退避/断路器、环回/HTTPS/逐级 `O_NOFOLLOW`/`nodev`/`nosuid`、磁盘下限/单飞命名空间/停机 flush/ABA 判据；中央报告登记 `GM-FS-01..03`。 |
 | 2026-12-09 | 第二轮全栈竞品审计（五服务对齐；`scorpiofs` @ `326e48b5`，`0.4.1`；对照 `lore`、`sapling`、`dolt`、`go-git`、`lakeFS`） | **首次建立 `scorpiofs/docs/plan/plan-long.md`**。正式确立 `FS-01..04` 与五服务非目标边界；写入 `GM-FS-02`（Top-2 A2：`0.0.0.0:2725` 默认绑定、`Mst2Client` 明文带密、`secure_fs` 逐级 `O_NOFOLLOW`、`nodev`/`nosuid` + `CLOEXEC`）、`FS-01`（`GM-FS-01` 恢复退避上限）与 `FS-03`（缓存磁盘下限、单飞隔离、停机 flush、防 ABA 与损坏元页边界），并衔接既定打包计划 `plan-20260831.md`（`FS-04`）。 |
 | 2026-11-02 | 首轮全栈竞品审计（旧基线 `790f2362`） | 提出 `GM-FS-01`（挂载恢复/断路）与与 Libra FUSE 职责隔离结论；当时 `scorpiofs` 尚未建立 `plan-long.md`。 |

@@ -1271,9 +1271,28 @@ async fn actual_waiters_at_local_caller_limit_reject_before_a_second_metadata_re
     assert!(server.reader.prove_file("file000").await.is_ok());
 }
 
+#[test]
+fn process_initializer_admission_is_shared_across_distinct_reader_instances() {
+    // This test must hold every process permit. TEST_LOCK only serializes this
+    // module, so unrelated readers can otherwise reject one of the 16 leaders.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "snapshot::proven_file::tests::process_initializer_admission_child",
+        ])
+        .output()
+        .unwrap();
+    // A stale filter also exits successfully, with zero tests run.
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{output:?}"
+    );
+}
+
 #[tokio::test]
-async fn process_initializer_admission_is_shared_across_distinct_reader_instances() {
-    let _serial = TEST_LOCK.lock().await;
+#[ignore = "run in its own process by the process initializer admission test"]
+async fn process_initializer_admission_child() {
     let mut servers = Vec::new();
     let mut tasks = Vec::new();
     for _ in 0..4 {

@@ -9,6 +9,7 @@ pub struct ScorpioConfig {
     pub store_path: String,
     pub mst2_base_url: String,
     pub mst2_auth_token: String,
+    pub mst2_require_auth: bool,
     pub log_level: String,
 }
 
@@ -19,6 +20,7 @@ impl fmt::Debug for ScorpioConfig {
             .field("store_path", &self.store_path)
             .field("mst2_base_url", &self.mst2_base_url)
             .field("mst2_auth_token", &"<redacted>")
+            .field("mst2_require_auth", &self.mst2_require_auth)
             .field("log_level", &self.log_level)
             .finish()
     }
@@ -54,6 +56,7 @@ fn defaults() -> ScorpioConfig {
         store_path: format!("/tmp/megadir-{username}/store"),
         mst2_base_url: "http://127.0.0.1:19700".to_string(),
         mst2_auth_token: String::new(),
+        mst2_require_auth: false,
         log_level: "info".to_string(),
     }
 }
@@ -72,6 +75,7 @@ impl RawResolver {
             "store_path",
             "mst2_base_url",
             "mst2_auth_token",
+            "mst2_require_auth",
             "log_level",
         ]
         .into_iter()
@@ -114,6 +118,45 @@ impl RawResolver {
             .map(|value| string_value(value, key))
             .unwrap_or(Ok(None))
     }
+
+    fn get_bool(&self, key: &str, section: &str, short: &str) -> ConfigResult<Option<bool>> {
+        if let Some(value) = self.cli.get(key).filter(|value| !value.trim().is_empty()) {
+            return parse_bool_str(value, key).map(Some);
+        }
+        if let Some(value) = self
+            .environment
+            .get(key)
+            .filter(|value| !value.trim().is_empty())
+        {
+            return parse_bool_str(value, key).map(Some);
+        }
+        if let Some(value) = self
+            .file
+            .get(section)
+            .and_then(toml::Value::as_table)
+            .and_then(|table| table.get(short))
+        {
+            return bool_value(value, key).map(Some);
+        }
+        self.file
+            .get(key)
+            .map(|value| bool_value(value, key).map(Some))
+            .unwrap_or(Ok(None))
+    }
+}
+
+fn parse_bool_str(value: &str, key: &str) -> ConfigResult<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
+        _ => Err(format!("Invalid value for '{key}': expected a boolean")),
+    }
+}
+
+fn bool_value(value: &toml::Value, key: &str) -> ConfigResult<bool> {
+    value
+        .as_bool()
+        .ok_or_else(|| format!("Invalid value for '{key}': expected a boolean"))
 }
 
 fn string_value(value: &toml::Value, key: &str) -> ConfigResult<Option<String>> {
@@ -134,6 +177,14 @@ fn validate_url(value: &str) -> ConfigResult<()> {
 
 fn resolve_config(resolver: &RawResolver) -> (ScorpioConfig, Vec<ConfigError>) {
     let mut errors = Vec::new();
+    let default = defaults();
+    let mst2_require_auth = match resolver.get_bool("mst2_require_auth", "mst2", "require_auth") {
+        Ok(value) => value.unwrap_or(default.mst2_require_auth),
+        Err(error) => {
+            errors.push(error);
+            default.mst2_require_auth
+        }
+    };
     let mut resolve = |key, section, short, default| match resolver.get(key, section, short) {
         Ok(value) => value.unwrap_or(default),
         Err(error) => {
@@ -141,7 +192,6 @@ fn resolve_config(resolver: &RawResolver) -> (ScorpioConfig, Vec<ConfigError>) {
             default
         }
     };
-    let default = defaults();
     let config = ScorpioConfig {
         store_path: resolve("store_path", "server", "store_path", default.store_path),
         mst2_base_url: resolve("mst2_base_url", "mst2", "base_url", default.mst2_base_url),
@@ -151,10 +201,17 @@ fn resolve_config(resolver: &RawResolver) -> (ScorpioConfig, Vec<ConfigError>) {
             "auth_token",
             default.mst2_auth_token,
         ),
+        mst2_require_auth,
         log_level: resolve("log_level", "server", "log_level", default.log_level),
     };
     if let Err(error) = validate_url(&config.mst2_base_url) {
         errors.push(error);
+    }
+    if config.mst2_require_auth && config.mst2_auth_token.trim().is_empty() {
+        errors.push(
+            "Invalid value for 'mst2_auth_token': required when mst2_require_auth is true (set mst2_auth_token or SCORPIO_MST2_AUTH_TOKEN)"
+                .to_string(),
+        );
     }
     for (name, value) in [
         ("store_path", &config.store_path),
@@ -239,6 +296,9 @@ pub fn mst2_base_url() -> &'static str {
 }
 pub fn mst2_auth_token() -> &'static str {
     &get_config().mst2_auth_token
+}
+pub fn mst2_require_auth() -> bool {
+    get_config().mst2_require_auth
 }
 pub fn log_level() -> &'static str {
     &get_config().log_level
@@ -342,5 +402,64 @@ mod tests {
         assert_eq!(fs::read_to_string(file).unwrap(), input);
         assert!(!store.parent().unwrap().exists());
         assert!(!temp.path().join("invalid-legacy-state.toml").exists());
+    }
+
+    #[test]
+    fn require_auth_defaults_false_and_rejects_missing_token() {
+        let (default_config, errors) =
+            resolve_config(&resolver(toml::Table::new(), HashMap::new()));
+        assert!(errors.is_empty());
+        assert!(!default_config.mst2_require_auth);
+
+        let file = toml::from_str(r#"mst2_require_auth = true"#).unwrap();
+        let (_, errors) = resolve_config(&resolver(file, HashMap::new()));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("mst2_auth_token") && e.contains("SCORPIO_MST2_AUTH_TOKEN")),
+            "{errors:?}"
+        );
+
+        let file = toml::from_str(
+            r#"mst2_require_auth = false
+               [mst2]
+               require_auth = true
+               auth_token = "tok""#,
+        )
+        .unwrap();
+        let (config, errors) = resolve_config(&resolver(file, HashMap::new()));
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(config.mst2_require_auth);
+        assert_eq!(config.mst2_auth_token, "tok");
+
+        let env_resolver = RawResolver {
+            file: toml::from_str(r#"mst2_require_auth = false"#).unwrap(),
+            cli: HashMap::new(),
+            environment: HashMap::from([("mst2_require_auth".into(), "true".into())]),
+        };
+        let (config, errors) = resolve_config(&env_resolver);
+        assert!(config.mst2_require_auth);
+        assert!(
+            errors.iter().any(|e| e.contains("mst2_auth_token")),
+            "{errors:?}"
+        );
+
+        let bad_toml = toml::from_str(r#"mst2_require_auth = "yes""#).unwrap();
+        let (_, errors) = resolve_config(&resolver(bad_toml, HashMap::new()));
+        assert!(
+            errors.iter().any(|e| e.contains("mst2_require_auth")),
+            "{errors:?}"
+        );
+
+        let bad_env = RawResolver {
+            file: toml::Table::new(),
+            cli: HashMap::new(),
+            environment: HashMap::from([("mst2_require_auth".into(), "maybe".into())]),
+        };
+        let (_, errors) = resolve_config(&bad_env);
+        assert!(
+            errors.iter().any(|e| e.contains("mst2_require_auth")),
+            "{errors:?}"
+        );
     }
 }

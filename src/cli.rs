@@ -48,6 +48,16 @@ pub fn init(
     Ok(())
 }
 
+/// Apply the same credential policy to the daemon and both checkout commands.
+fn configured_mst2_client() -> Mst2Client {
+    let token = config::mst2_auth_token();
+    Mst2Client::with_token(
+        config::mst2_base_url(),
+        (!token.is_empty()).then(|| token.to_owned()),
+    )
+    .with_require_auth(config::mst2_require_auth())
+}
+
 /// Run the workspace control daemon until a shutdown signal. Filesystems are
 /// mounted by explicit requests, after selecting their fixed lower view.
 /// Assumes [`init`] has already loaded configuration.
@@ -79,6 +89,13 @@ pub async fn serve_with_options(
     read_profile: bool,
     async_hints: bool,
 ) -> i32 {
+    if config::mst2_require_auth() && config::mst2_auth_token().trim().is_empty() {
+        tracing::error!(
+            "mst2_require_auth is true but mst2_auth_token is empty; set mst2_auth_token or SCORPIO_MST2_AUTH_TOKEN"
+        );
+        return exit::CONFIG;
+    }
+
     // Bind the HTTP listener up-front so a bind failure is a clean exit (code 4)
     // rather than a panic inside the daemon task.
     let listener = match tokio::net::TcpListener::bind(http_addr).await {
@@ -101,12 +118,8 @@ pub async fn serve_with_options(
         },
     };
 
-    let token = config::mst2_auth_token();
     let paths = config::runtime_paths();
-    let client = Mst2Client::with_token(
-        config::mst2_base_url(),
-        (!token.is_empty()).then(|| token.to_owned()),
-    );
+    let client = configured_mst2_client();
     let mut workspace_config =
         WorkspaceConfig::new(paths.workspace_root.into(), paths.cache_root.into());
     workspace_config.read_profile = read_profile;
@@ -436,6 +449,7 @@ const CONFIG_TEMPLATE: &str = r#"# ScorpioFS configuration. Every key can be ove
 # precedence is CLI > env > this file > built-in defaults.
 mst2_base_url = "http://127.0.0.1:19700"
 mst2_auth_token = ""
+mst2_require_auth = false
 store_path = "/tmp/scorpio-megadir/store"
 log_level = "info"
 "#;

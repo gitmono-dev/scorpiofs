@@ -1,8 +1,6 @@
 //! Explicit online export of a private, immutable source image. This is a
 //! checkout, not a revocable mount. Serving it is a separate privileged step.
 //! Never pass credentials or a server-provided path to the image builder.
-use ring::digest::{self, Context, SHA256};
-use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, DirBuilder, File, OpenOptions, Permissions},
     io::{self, Read, Write},
@@ -11,11 +9,14 @@ use std::{
     process::Stdio,
     time::Instant,
 };
+
+use ring::digest::{self, Context, SHA256};
+use serde::{Deserialize, Serialize};
 use tokio::{io::BufWriter, process::Command};
 
 use crate::{
-    snapshot::{Mst2Client, ResolveRequest, ResolveTarget, SnapshotReader},
-    util::{config, mount_owner::mount_owner},
+    snapshot::{ResolveRequest, ResolveTarget, SnapshotReader},
+    util::mount_owner::mount_owner,
 };
 
 pub mod delta;
@@ -389,11 +390,7 @@ async fn execute(
     dir: &Path,
     encoder: &Path,
 ) -> Result<Receipt> {
-    let token = config::mst2_auth_token();
-    let client = Mst2Client::with_token(
-        config::mst2_base_url(),
-        (!token.is_empty()).then(|| token.to_owned()),
-    );
+    let client = crate::cli::configured_mst2_client();
     let mut req = ResolveRequest::latest(scope, 300);
     if let Some(view_id) = view {
         req.target = ResolveTarget::View { view_id };

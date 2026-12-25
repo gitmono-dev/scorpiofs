@@ -2,8 +2,10 @@
 //! lifetime of every issued payload stay under ContentBudget's semaphores.
 //! Weak references never keep views, source data, or a lease alive.
 
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, Weak};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex, Weak},
+};
 
 use tokio::sync::Semaphore;
 
@@ -57,8 +59,9 @@ impl Reclaimer {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use tokio::sync::OwnedSemaphorePermit;
+
+    use super::*;
 
     #[derive(Default)]
     struct Dummy(Mutex<Option<Arc<OwnedSemaphorePermit>>>);

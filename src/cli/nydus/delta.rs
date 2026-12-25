@@ -1,9 +1,5 @@
 //! Materialize a verified change set, with no name from the source used as
 //! a local filesystem path. Only a successful, synced generation is visible.
-use super::{check, private, transport::path_ok, Result, Staging};
-use crate::snapshot::{Mst2Client, ResolveRequest, ResolveTarget, SnapshotReader};
-use crate::util::{config, mount_owner::mount_owner};
-use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
@@ -11,6 +7,14 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     time::Instant,
+};
+
+use serde_json::{json, Value};
+
+use super::{check, private, transport::path_ok, Result, Staging};
+use crate::{
+    snapshot::{Mst2Client, ResolveRequest, ResolveTarget, SnapshotReader},
+    util::mount_owner::mount_owner,
 };
 
 fn put(path: &Path, data: &[u8]) -> Result<()> {
@@ -117,11 +121,7 @@ async fn execute(
     to: &str,
     output: &Path,
 ) -> Result<Value> {
-    let token = config::mst2_auth_token();
-    let client = Mst2Client::with_token(
-        config::mst2_base_url(),
-        (!token.is_empty()).then(|| token.to_owned()),
-    );
+    let client = crate::cli::configured_mst2_client();
     let base = resolve(&client, scope, from).await?;
     let result = async {
         check(

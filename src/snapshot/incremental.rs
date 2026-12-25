@@ -33,7 +33,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::{self, File},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -119,6 +119,86 @@ pub struct SyncMeters {
     pub unique_page_rehashes: u64,
     /// Actual bytes passed to those local page hash calls, with repetition.
     pub page_rehash_bytes: u64,
+}
+
+/// Spec 13 §6 phase-completion timings for one mount or hydration operation,
+/// measured in milliseconds elapsed since the operation started.
+///
+/// Enforces the `scorpiofs#59` / `mega2#20` invariant: once a run fails
+/// verification ([`PhaseTimings::mark_verify_failed`]), `T_durable_complete`
+/// is cleared and can never be published for that run.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PhaseTimings {
+    /// Elapsed milliseconds until the mount became ready (`T_mount`).
+    #[serde(rename = "T_mount")]
+    pub t_mount_ms: Option<u64>,
+    /// Elapsed milliseconds until the first useful read/view (`T_first_useful`).
+    #[serde(rename = "T_first_useful")]
+    pub t_first_useful_ms: Option<u64>,
+    /// Elapsed milliseconds until metadata closure completed (`T_metadata_complete`).
+    #[serde(rename = "T_metadata_complete")]
+    pub t_metadata_complete_ms: Option<u64>,
+    /// Elapsed milliseconds until content hydration completed (`T_content_complete`).
+    #[serde(rename = "T_content_complete")]
+    pub t_content_complete_ms: Option<u64>,
+    /// Elapsed milliseconds until durable verification/commit completed
+    /// (`T_durable_complete`). Always `None` when `failed` is `true`.
+    #[serde(rename = "T_durable_complete")]
+    pub t_durable_complete_ms: Option<u64>,
+    /// True once verification or the operation itself has failed.
+    #[serde(default)]
+    pub failed: bool,
+}
+
+impl PhaseTimings {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record_mount(&mut self, elapsed_ms: u64) {
+        self.t_mount_ms.get_or_insert(elapsed_ms);
+    }
+
+    pub fn record_first_useful(&mut self, elapsed_ms: u64) {
+        self.t_first_useful_ms.get_or_insert(elapsed_ms);
+    }
+
+    pub fn record_metadata_complete(&mut self, elapsed_ms: u64) {
+        self.t_metadata_complete_ms.get_or_insert(elapsed_ms);
+    }
+
+    pub fn record_content_complete(&mut self, elapsed_ms: u64) {
+        self.t_content_complete_ms.get_or_insert(elapsed_ms);
+    }
+
+    /// Record `T_durable_complete` only if the run has not failed verification.
+    ///
+    /// Returns `true` if recorded (or already recorded on a non-failed run),
+    /// or `false` if suppressed because `failed` is `true`.
+    pub fn record_durable_complete(&mut self, elapsed_ms: u64) -> bool {
+        if self.failed {
+            self.t_durable_complete_ms = None;
+            return false;
+        }
+        self.t_durable_complete_ms.get_or_insert(elapsed_ms);
+        true
+    }
+
+    /// Mark the run as verification-failed. Clears `T_durable_complete` and
+    /// prevents any subsequent call from publishing it.
+    pub fn mark_verify_failed(&mut self) {
+        self.failed = true;
+        self.t_durable_complete_ms = None;
+    }
+
+    /// Effective `T_durable_complete` in milliseconds; always `None` when failed.
+    pub fn durable_complete_ms(&self) -> Option<u64> {
+        if self.failed {
+            None
+        } else {
+            self.t_durable_complete_ms
+        }
+    }
 }
 
 /// Explicitly unlock before closing. A forked child or duplicated descriptor
@@ -642,6 +722,8 @@ pub struct IncrementalSync<'a> {
     auth_domain: String,
     codec: u16,
     meters: SyncMeters,
+    phase_timings: PhaseTimings,
+    started_at: Instant,
     reused_page_ids: HashSet<String>,
     rehashed_page_ids: HashSet<[u8; 32]>,
     closure_meters: SnapshotClosureMeters,
@@ -655,6 +737,8 @@ impl<'a> IncrementalSync<'a> {
             auth_domain: reader.authorized_context().cache_domain().id().to_string(),
             codec: reader.descriptor().metadata_codec,
             meters: SyncMeters::default(),
+            phase_timings: PhaseTimings::new(),
+            started_at: Instant::now(),
             reused_page_ids: HashSet::new(),
             rehashed_page_ids: HashSet::new(),
             closure_meters: SnapshotClosureMeters::default(),
@@ -663,6 +747,11 @@ impl<'a> IncrementalSync<'a> {
 
     pub fn meters(&self) -> SyncMeters {
         self.meters
+    }
+
+    /// Spec 13 §6 phase timings recorded during the most recent sync pass.
+    pub fn phase_timings(&self) -> &PhaseTimings {
+        &self.phase_timings
     }
 
     /// Root-proof work is additional to acquisition's `traversal_nodes`.
@@ -675,6 +764,8 @@ impl<'a> IncrementalSync<'a> {
             .authorized_context()
             .bind_scope_cache(self.cache.dir())?;
         self.meters = SyncMeters::default();
+        self.phase_timings = PhaseTimings::new();
+        self.started_at = Instant::now();
         self.reused_page_ids.clear();
         self.rehashed_page_ids.clear();
         self.closure_meters = SnapshotClosureMeters::default();
@@ -686,6 +777,20 @@ impl<'a> IncrementalSync<'a> {
     /// of this API. Full proof still visits the entire logical namespace.
     pub async fn sync_snapshot(&mut self) -> Result<ValidatedSnapshotClosure, SnapshotError> {
         self.reset()?;
+        let result = self.sync_snapshot_inner().await;
+        match &result {
+            Ok(_) => {
+                let elapsed_ms = self.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                self.phase_timings.record_metadata_complete(elapsed_ms);
+            }
+            Err(_) => {
+                self.phase_timings.mark_verify_failed();
+            }
+        }
+        result
+    }
+
+    async fn sync_snapshot_inner(&mut self) -> Result<ValidatedSnapshotClosure, SnapshotError> {
         if !self.reader.capabilities().features.metadata_pages {
             return Err(SnapshotError::new(
                 SnapshotErrorCode::SnapshotNotReady,
@@ -742,6 +847,20 @@ impl<'a> IncrementalSync<'a> {
     /// page tree and all of its child directories have finished.
     pub async fn sync(&mut self) -> Result<Vec<SnapshotFile>, SnapshotError> {
         self.reset()?;
+        let result = self.sync_inner().await;
+        match &result {
+            Ok(_) => {
+                let elapsed_ms = self.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                self.phase_timings.record_metadata_complete(elapsed_ms);
+            }
+            Err(_) => {
+                self.phase_timings.mark_verify_failed();
+            }
+        }
+        result
+    }
+
+    async fn sync_inner(&mut self) -> Result<Vec<SnapshotFile>, SnapshotError> {
         let mut transaction = self.cache.sync_transaction(&mut self.meters).await?;
         let files = self.acquire(&mut transaction).await?;
         for file in &files {
@@ -1576,6 +1695,57 @@ mod tests {
             ..SyncMeters::default()
         };
         assert_ne!(m2.fetched_pages, m2.reused_pages);
+    }
+
+    #[test]
+    fn phase_timings_use_canonical_names_and_suppress_durable_after_verify_fail() {
+        let mut t = PhaseTimings::new();
+        t.record_mount(10);
+        t.record_first_useful(15);
+        t.record_metadata_complete(25);
+        t.record_content_complete(80);
+        // First recording wins for idempotency.
+        t.record_mount(99);
+        assert!(t.record_durable_complete(100));
+        assert_eq!(t.durable_complete_ms(), Some(100));
+
+        let json = serde_json::to_value(&t).unwrap();
+        assert_eq!(json["T_mount"], 10);
+        assert_eq!(json["T_first_useful"], 15);
+        assert_eq!(json["T_metadata_complete"], 25);
+        assert_eq!(json["T_content_complete"], 80);
+        assert_eq!(json["T_durable_complete"], 100);
+        assert_eq!(json["failed"], false);
+
+        // Failure after optimistic recording clears T_durable_complete.
+        t.mark_verify_failed();
+        assert!(t.failed);
+        assert_eq!(t.t_durable_complete_ms, None);
+        assert_eq!(t.durable_complete_ms(), None);
+        // Subsequent durable completion attempts are rejected.
+        assert!(!t.record_durable_complete(120));
+        assert_eq!(t.t_durable_complete_ms, None);
+        let failed_json = serde_json::to_value(&t).unwrap();
+        assert!(failed_json["T_durable_complete"].is_null());
+        assert_eq!(failed_json["failed"], true);
+
+        // Failure before durable completion also prevents publishing it.
+        let mut early_fail = PhaseTimings::new();
+        early_fail.record_metadata_complete(30);
+        early_fail.mark_verify_failed();
+        assert!(!early_fail.record_durable_complete(90));
+        assert_eq!(early_fail.t_durable_complete_ms, None);
+        assert_eq!(early_fail.durable_complete_ms(), None);
+        let decoded: PhaseTimings = serde_json::from_value(serde_json::json!({
+            "T_mount": 5,
+            "T_first_useful": 8,
+            "T_metadata_complete": 12,
+            "T_content_complete": 20,
+            "T_durable_complete": 25,
+            "failed": true
+        }))
+        .unwrap();
+        assert_eq!(decoded.durable_complete_ms(), None);
     }
 
     #[tokio::test]

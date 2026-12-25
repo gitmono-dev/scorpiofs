@@ -1,5 +1,6 @@
-use super::*;
 use std::os::unix::fs::symlink;
+
+use super::*;
 
 fn seed(base: &Path) -> Image {
     let uid = mount_owner().uid;

@@ -75,10 +75,7 @@ qlean-ci = []
 [dev-dependencies]
 anyhow = "1.0.104"
 tempfile = "3.27.0"
-assert_cmd = "2.2.2"
-reqwest = "0.13.5"
 http = "1.5.0"
-tower = "0.5.3"
 
 [[test]]
 name = "qlean_installer"

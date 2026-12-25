@@ -471,7 +471,7 @@ async fn map_response(
     assert!(query["path"].trim_start_matches('/').starts_with("range"));
     assert_eq!(query["expected_digest"], id(&map.file_content_id));
     if f.map_not_ready
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
             remaining.checked_sub(1)
         })
         .is_ok()

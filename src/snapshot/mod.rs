@@ -62,7 +62,7 @@ pub use content_profile::OBJECT_CAP;
 pub use coordinator::{FetchCoordinator, FetchCoordinatorCounts, FetchCoordinatorLimits};
 pub use durable::{CompletionKind, DurableStore, HydrateReport, LocalCasRangeMeters, ViewMeta};
 pub use frames::LeaseReleaseOutcome;
-pub use incremental::{ClosureRecord, IncrementalSync, ScopeCache, SyncMeters};
+pub use incremental::{ClosureRecord, IncrementalSync, PhaseTimings, ScopeCache, SyncMeters};
 pub use owned_range::{OwnedChunkedFile, VerifiedRange};
 pub use path_state::{
     MetadataProofLimits, SnapshotDirectoryEntry, SnapshotNodeIdentity, SnapshotNodeKind,

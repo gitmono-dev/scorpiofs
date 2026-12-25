@@ -1,12 +1,14 @@
 //! Stream one authenticated closure into a Nydus OCI tar input. No source
 //! files or temporary tarball are written on the host filesystem.
+use std::io;
+
+use ring::digest::{Context, SHA256};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
+
 use super::{check, Result};
 use crate::snapshot::{
     OwnedChunkedFile, SnapshotFile, SnapshotReader, ValidatedSnapshotClosure, OBJECT_CAP,
 };
-use ring::digest::{Context, SHA256};
-use std::io;
-use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 const BLOCK: usize = 512;
 const ZERO: [u8; BLOCK] = [0; BLOCK];

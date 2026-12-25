@@ -41,6 +41,9 @@ pub struct Mst2Client {
     /// Bearer token for the snapshot surface (spec 04 §1). Sent as
     /// `Authorization` on every request; unset for lab-only deployments.
     token: Arc<StdMutex<Option<String>>>,
+    /// When true, fail loudly before issuing any request if no bearer token is
+    /// configured.
+    require_auth: bool,
     /// The lease this client resolved, sent as `X-Mega-Snapshot-Lease` on
     /// snapshot-bound requests (spec 04 §1: identity in headers, not URLs).
     lease: Arc<StdMutex<Option<String>>>,
@@ -97,6 +100,7 @@ impl Mst2Client {
             request_timeout: REQUEST_TIMEOUT,
             base: base_url.into().trim_end_matches('/').to_string(),
             token: Arc::new(StdMutex::new(token)),
+            require_auth: false,
             lease: Arc::new(StdMutex::new(None)),
             bound_credentials: None,
             profile: None,
@@ -110,6 +114,14 @@ impl Mst2Client {
     /// The transport hard ceiling is 60 seconds; zero selects one millisecond.
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout.clamp(Duration::from_millis(1), REQUEST_TIMEOUT);
+        self
+    }
+
+    /// Require a non-empty bearer token before issuing any snapshot request.
+    ///
+    /// Preserved across clones and derived readers created for resolve/leases.
+    pub fn with_require_auth(mut self, require_auth: bool) -> Self {
+        self.require_auth = require_auth;
         self
     }
 
@@ -427,9 +439,18 @@ impl Mst2Client {
         mut receipt: Option<&mut super::ResolveTraceReceipt>,
     ) -> Result<reqwest::Response, SnapshotError> {
         // Spec 04 §1: identity travels in headers — bearer credential plus
-        // the resolved lease — never in the URL.
+        // the resolved lease — never in the URL. Never expose either one over
+        // a non-loopback cleartext transport.
+        let (token, lease) = self.credentials();
+        let has_token = token.as_deref().is_some_and(|t| !t.trim().is_empty());
+        if self.require_auth && !has_token {
+            return Err(SnapshotError::new(
+                SnapshotErrorCode::Unauthenticated,
+                "authentication is required (mst2_require_auth=true) but no bearer token is configured; set mst2_auth_token or SCORPIO_MST2_AUTH_TOKEN",
+            ));
+        }
         let builder = {
-            let (token, lease) = self.credentials();
+            validate_credential_transport(&self.base, token.is_some() || lease.is_some())?;
             let mut b = builder;
             if let Some(t) = token {
                 b = b.header(reqwest::header::AUTHORIZATION, format!("Bearer {t}"));
@@ -507,6 +528,9 @@ impl Mst2Client {
                     let status = resp.status();
                     let bytes = match read_json_bytes(resp, self.response_byte_limit()).await {
                         Ok(bytes) => bytes,
+                        Err(_error) if !has_token && status == StatusCode::UNAUTHORIZED => {
+                            return Err(unauthenticated_missing_token(status));
+                        }
                         Err(_error) if attempt < MAX_ATTEMPTS && retryable_status(status) => {
                             // A retryable status with a truncated, reset, or
                             // oversized body cannot be classified safely. Keep
@@ -523,6 +547,16 @@ impl Mst2Client {
                             return Err(error);
                         }
                     };
+                    if !has_token && status == StatusCode::UNAUTHORIZED {
+                        let mut error = self.response_error(&bytes, status);
+                        if error.code != SnapshotErrorCode::IntegrityError {
+                            error.code = SnapshotErrorCode::Unauthenticated;
+                        }
+                        if error.code == SnapshotErrorCode::Unauthenticated {
+                            error.message = missing_token_message(&error.message);
+                        }
+                        return Err(error);
+                    }
                     let retryable = super::error_wire::CanonicalSnapshotError::parse_response(
                         &bytes,
                         status.as_u16(),
@@ -544,7 +578,11 @@ impl Mst2Client {
                             .await
                             .map_err(|_| request_deadline())?;
                     } else {
-                        return Err(self.response_error(&bytes, status));
+                        let mut error = self.response_error(&bytes, status);
+                        if !has_token && error.code == SnapshotErrorCode::Unauthenticated {
+                            error.message = missing_token_message(&error.message);
+                        }
+                        return Err(error);
                     }
                 }
                 Ok(resp) => return Ok(resp),
@@ -830,6 +868,36 @@ impl Mst2Client {
     }
 }
 
+fn validate_credential_transport(
+    base_url: &str,
+    has_credentials: bool,
+) -> Result<(), SnapshotError> {
+    if !has_credentials {
+        return Ok(());
+    }
+    let allowed = url::Url::parse(base_url).ok().is_some_and(|url| {
+        url.host().is_some()
+            && match url.scheme() {
+                "https" => true,
+                "http" => match url.host() {
+                    Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+                    Some(url::Host::Ipv4(address)) => address.is_loopback(),
+                    Some(url::Host::Ipv6(address)) => address.is_loopback(),
+                    None => false,
+                },
+                _ => false,
+            }
+    });
+    if allowed {
+        Ok(())
+    } else {
+        Err(SnapshotError::new(
+            SnapshotErrorCode::InvalidRequest,
+            "snapshot bearer tokens and leases require an https:// base URL or a loopback http:// base URL (localhost, 127.0.0.1, or [::1])",
+        ))
+    }
+}
+
 fn buffered_limit() -> SnapshotError {
     SnapshotError::new(
         SnapshotErrorCode::LimitExceeded,
@@ -871,6 +939,27 @@ fn request_deadline() -> SnapshotError {
         SnapshotErrorCode::TemporaryUnavailable,
         "snapshot request deadline exceeded",
     )
+}
+
+fn unauthenticated_missing_token(status: StatusCode) -> SnapshotError {
+    SnapshotError {
+        code: SnapshotErrorCode::Unauthenticated,
+        message: format!(
+            "HTTP {} UNAUTHENTICATED: no bearer token is configured; set mst2_auth_token or SCORPIO_MST2_AUTH_TOKEN",
+            status.as_u16()
+        ),
+        http_status: status.as_u16(),
+    }
+}
+
+fn missing_token_message(detail: &str) -> String {
+    if detail.trim().is_empty() {
+        "no bearer token is configured; set mst2_auth_token or SCORPIO_MST2_AUTH_TOKEN".into()
+    } else {
+        format!(
+            "{detail} (no bearer token configured; set mst2_auth_token or SCORPIO_MST2_AUTH_TOKEN)"
+        )
+    }
 }
 
 async fn read_json_bytes(
@@ -1510,6 +1599,47 @@ mod tests {
             ),
         );
         headers
+    }
+
+    #[test]
+    fn credential_transport_allows_https_and_loopback_http_only() {
+        for base in [
+            "https://example.com",
+            "http://localhost:2725",
+            "http://127.0.0.1:2725",
+            "http://[::1]:2725",
+        ] {
+            validate_credential_transport(base, true)
+                .unwrap_or_else(|error| panic!("{base} should be allowed: {error}"));
+        }
+        validate_credential_transport("http://example.com", false).unwrap();
+
+        for base in [
+            "http://example.com",
+            "http://192.0.2.1:2725",
+            "ftp://127.0.0.1:2725",
+            "not a URL",
+        ] {
+            let error = validate_credential_transport(base, true).unwrap_err();
+            assert_eq!(error.code, SnapshotErrorCode::InvalidRequest, "{base}");
+            assert!(error.message.contains("https://"), "{base}");
+            assert!(error.message.contains("loopback"), "{base}");
+        }
+    }
+
+    #[tokio::test]
+    async fn token_and_lease_reject_non_loopback_http_before_transport() {
+        let token_client =
+            Mst2Client::with_token("http://example.com", Some("test-token".to_string()));
+        let lease_client = Mst2Client::new("http://example.com");
+        lease_client.bind_lease("test-lease");
+
+        for client in [token_client, lease_client] {
+            let request = client.http.get(format!("{}/probe", client.base()));
+            let error = client.send_retrying(request).await.unwrap_err();
+            assert_eq!(error.code, SnapshotErrorCode::InvalidRequest);
+            assert!(error.message.contains("loopback"));
+        }
     }
 
     #[test]

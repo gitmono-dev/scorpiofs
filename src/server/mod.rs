@@ -97,21 +97,21 @@ pub async fn mount_filesystem_with_writeback_cache<
     // not advertise READDIRPLUS, and same-user Finder/Terminal access does not
     // need allow_other.
     #[cfg(target_os = "linux")]
-    mount_options.allow_other(true).force_readdir_plus(true);
+    mount_options
+        .allow_other(true)
+        .force_readdir_plus(true)
+        .custom_options("nodev,nosuid");
     if enable_writeback_cache {
         apply_writeback_mount_options(&mut mount_options);
     }
 
     tracing::debug!("about to mount FUSE filesystem at: {:?}", mount_path);
     let session = Session::<F>::new(mount_options);
-    // Linux's direct mount syscall requires CAP_SYS_ADMIN. Ordinary users
-    // must let the FUSE helper create the connection and own its unmount path.
+    // Use the FUSE helper on Linux so the nodev/nosuid options are translated
+    // into mount flags; the direct mount syscall treats them as FUSE data
+    // options and rejects them.
     #[cfg(target_os = "linux")]
-    let mounted = if unsafe { libc::geteuid() } == 0 {
-        session.mount(fs, mount_path).await
-    } else {
-        session.mount_with_unprivileged(fs, mount_path).await
-    };
+    let mounted = session.mount_with_unprivileged(fs, mount_path).await;
     #[cfg(not(target_os = "linux"))]
     let mounted = session.mount(fs, mount_path).await;
     mounted.map_err(|e| {

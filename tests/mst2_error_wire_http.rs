@@ -79,7 +79,17 @@ async fn every_spec_error_preserves_legacy_fallback_and_actual_http_status() {
         let error = response(status, envelope(code)).await;
         assert_eq!(error.code, expected, "{code}");
         assert_eq!(error.http_status, status);
-        assert_eq!(error.message, "public error");
+        if code == "UNAUTHENTICATED" {
+            assert!(error.message.contains("public error"), "{}", error.message);
+            assert!(
+                error.message.contains("mst2_auth_token")
+                    && error.message.contains("SCORPIO_MST2_AUTH_TOKEN"),
+                "{}",
+                error.message
+            );
+        } else {
+            assert_eq!(error.message, "public error");
+        }
         let bad_status = if status == 404 { 403 } else { 404 };
         let error = response(bad_status, envelope(code)).await;
         assert_eq!(

@@ -325,7 +325,7 @@ async fn map(
     assert_eq!(query["expected_digest"], id(&f.map.file_content_id));
     f.record("chunk-map", json!(query));
     if f.map_not_ready
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
             remaining.checked_sub(1)
         })
         .is_ok()

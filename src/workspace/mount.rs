@@ -270,8 +270,9 @@ fn kernel_mount_present(path: &Path) -> std::io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::probe_mount_root;
     use std::{io, os::unix::fs::MetadataExt};
+
+    use super::probe_mount_root;
 
     #[cfg(target_os = "linux")]
     #[tokio::test]

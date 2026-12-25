@@ -4,9 +4,9 @@
 mod facts;
 mod page_hints;
 mod shared;
-pub(crate) use shared::SharedObjects;
-
 use std::{mem::size_of, sync::Arc};
+
+pub(crate) use shared::SharedObjects;
 
 use super::{
     cas_content::VerifiedCasContent,

@@ -7,11 +7,33 @@
 //! validate the descriptor.  The descriptor also makes a replacement after
 //! open harmless: callers read and hash the object that they opened.
 
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
+#[cfg(unix)]
 use std::{
-    fs::{File, OpenOptions},
+    ffi::{CString, OsStr},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::ffi::OsStrExt,
+    },
+    path::Component,
+};
+use std::{
+    fs::File,
     io,
     path::{Path, PathBuf},
 };
+
+#[derive(Clone, Copy)]
+enum RegularOpen {
+    Read,
+    ReadNonblocking,
+    ReadWriteCreate,
+    WriteTruncate,
+    AppendCreate,
+    Write,
+    CreateNew,
+}
 
 /// Open a local object for reading without following a final symlink.
 ///
@@ -19,11 +41,7 @@ use std::{
 /// helper deliberately leaves size and digest checks to the caller because
 /// different users have different fixed-view invariants.
 pub(crate) fn open_regular(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    add_no_follow(&mut options);
-
-    open_checked(options, path)
+    open_checked(path, RegularOpen::Read)
 }
 
 /// Open a read-only regular object without blocking on a substituted FIFO.
@@ -32,67 +50,82 @@ pub(crate) fn open_regular(path: &Path) -> io::Result<File> {
 /// FIFO writer is present. It does not change regular-file read semantics.
 /// Other platforms retain the existing no-follow read-only open behavior.
 pub(crate) fn open_regular_nonblocking(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[cfg(not(unix))]
-    add_no_follow(&mut options);
-
-    open_checked(options, path)
+    open_checked(path, RegularOpen::ReadNonblocking)
 }
 
 /// Open a fixed lock/record for read-write coordination without following a
 /// final symlink.  The caller decides whether to lock or write the handle.
 pub(crate) fn open_rw_create(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true);
-    add_no_follow(&mut options);
-    open_checked(options, path)
+    open_checked(path, RegularOpen::ReadWriteCreate)
 }
 
 /// Open a fixed record for replacement without following an existing final
 /// symlink.  This is used only for files whose name is controlled by the
 /// caller and whose contents are replaced atomically afterwards.
 pub(crate) fn open_write_truncate(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    add_no_follow(&mut options);
-    open_checked(options, path)
+    open_checked(path, RegularOpen::WriteTruncate)
 }
 
 /// Open an existing local record for append without following a final
 /// symlink.  The journal is append-only during normal hydration, but it is
 /// still integrity metadata and must not be redirected outside the cache.
 pub(crate) fn open_append_create(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.append(true).create(true);
-    add_no_follow(&mut options);
-    open_checked(options, path)
+    open_checked(path, RegularOpen::AppendCreate)
 }
 
 /// Open an existing local record for in-place updates without following a
 /// final symlink.
 pub(crate) fn open_write(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.write(true);
-    add_no_follow(&mut options);
-    open_checked(options, path)
+    open_checked(path, RegularOpen::Write)
 }
 
 /// Create a unique local temporary file without following a final symlink.
 pub(crate) fn open_create_new(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    add_no_follow(&mut options);
-    open_checked(options, path)
+    open_checked(path, RegularOpen::CreateNew)
 }
 
-fn open_checked(options: OpenOptions, path: &Path) -> io::Result<File> {
-    let file = options.open(path)?;
+#[cfg(unix)]
+fn open_checked(path: &Path, mode: RegularOpen) -> io::Result<File> {
+    let flags = match mode {
+        RegularOpen::Read => libc::O_RDONLY,
+        RegularOpen::ReadNonblocking => libc::O_RDONLY | libc::O_NONBLOCK,
+        RegularOpen::ReadWriteCreate => libc::O_RDWR | libc::O_CREAT,
+        RegularOpen::WriteTruncate => libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+        RegularOpen::AppendCreate => libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT,
+        RegularOpen::Write => libc::O_WRONLY,
+        RegularOpen::CreateNew => libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+    };
+    ensure_regular(open_anchored(path, flags)?)
+}
+
+#[cfg(not(unix))]
+fn open_checked(path: &Path, mode: RegularOpen) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    match mode {
+        RegularOpen::Read | RegularOpen::ReadNonblocking => {
+            options.read(true);
+        }
+        RegularOpen::ReadWriteCreate => {
+            options.read(true).write(true).create(true);
+        }
+        RegularOpen::WriteTruncate => {
+            options.write(true).create(true).truncate(true);
+        }
+        RegularOpen::AppendCreate => {
+            options.append(true).create(true);
+        }
+        RegularOpen::Write => {
+            options.write(true);
+        }
+        RegularOpen::CreateNew => {
+            options.write(true).create_new(true);
+        }
+    }
+    add_no_follow(&mut options);
+    ensure_regular(options.open(path)?)
+}
+
+fn ensure_regular(file: File) -> io::Result<File> {
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -102,13 +135,83 @@ fn open_checked(options: OpenOptions, path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn add_no_follow(options: &mut OpenOptions) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+#[cfg(unix)]
+fn open_anchored(path: &Path, flags: libc::c_int) -> io::Result<File> {
+    let name = path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "local integrity object path has no final file name",
+        )
+    })?;
+    let parent_path = path.parent().unwrap_or_else(|| Path::new(""));
+    let anchor = if parent_path.is_absolute() {
+        OsStr::new("/")
+    } else {
+        OsStr::new(".")
+    };
+    let mut parent = open_directory(None, anchor)?;
+    let mut first_component = parent_path.is_absolute();
+    for component in parent_path.components() {
+        let part = match component {
+            Component::RootDir | Component::CurDir => continue,
+            Component::Normal(part) => part,
+            Component::ParentDir => OsStr::new(".."),
+            Component::Prefix(_) => return Err(io::ErrorKind::InvalidInput.into()),
+        };
+        let follow_system_symlink = first_component
+            && cfg!(target_os = "macos")
+            && matches!(part.to_str(), Some("var" | "tmp" | "etc"));
+        parent = open_directory_component(&parent, part, follow_system_symlink)?;
+        first_component = false;
     }
 
+    let name = CString::new(name.as_bytes()).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o666 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn open_directory(parent: Option<&File>, name: &OsStr) -> io::Result<File> {
+    let name = CString::new(name.as_bytes()).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let fd = unsafe {
+        match parent {
+            Some(parent) => libc::openat(parent.as_raw_fd(), name.as_ptr(), flags),
+            None => libc::open(name.as_ptr(), flags),
+        }
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn open_directory_component(parent: &File, name: &OsStr, follow_symlink: bool) -> io::Result<File> {
+    let name = CString::new(name.as_bytes()).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let mut flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    if !follow_symlink {
+        flags |= libc::O_NOFOLLOW;
+    }
+    let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[cfg(not(unix))]
+fn add_no_follow(options: &mut OpenOptions) {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -183,10 +286,7 @@ pub(crate) fn prepare_current_regular(
 ) -> io::Result<Option<PreparedRemoval>> {
     use std::{
         ffi::CString,
-        os::{
-            fd::{AsRawFd, FromRawFd},
-            unix::ffi::OsStrExt,
-        },
+        os::fd::{AsRawFd, FromRawFd},
         path::Component,
     };
     if !directory.is_absolute()
@@ -211,23 +311,16 @@ pub(crate) fn prepare_current_regular(
         return Err(io::Error::last_os_error());
     }
     let mut parent = unsafe { File::from_raw_fd(fd) };
+    let mut first_component = true;
     for component in directory.components() {
         match component {
             Component::RootDir | Component::CurDir => continue,
             Component::Normal(part) => {
-                let part = CString::new(part.as_bytes())
-                    .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-                let fd = unsafe {
-                    libc::openat(
-                        parent.as_raw_fd(),
-                        part.as_ptr(),
-                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                    )
-                };
-                if fd < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                parent = unsafe { File::from_raw_fd(fd) };
+                let follow_system_symlink = first_component
+                    && cfg!(target_os = "macos")
+                    && matches!(part.to_str(), Some("var" | "tmp" | "etc"));
+                parent = open_directory_component(&parent, part, follow_system_symlink)?;
+                first_component = false;
             }
             _ => return Err(io::Error::from(io::ErrorKind::InvalidInput)),
         }
@@ -419,6 +512,49 @@ mod tests {
             assert!(open(&link).is_err());
             fs::remove_file(&link).unwrap();
             assert_eq!(fs::read(&target).unwrap(), b"sentinel");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn all_fixed_record_opens_reject_an_intermediate_symlink_directory() {
+        use std::{fs, os::unix::fs::symlink, path::Path};
+
+        let temp = tempfile::tempdir().unwrap();
+        let real = temp.path().join("real");
+        let outside = temp.path().join("outside");
+        let link = temp.path().join("link");
+        fs::create_dir(&real).unwrap();
+        fs::create_dir(&outside).unwrap();
+        symlink(&outside, &link).unwrap();
+
+        for (name, open, needs_existing) in [
+            (
+                "read",
+                super::open_regular as fn(&Path) -> std::io::Result<std::fs::File>,
+                true,
+            ),
+            ("read-nonblocking", super::open_regular_nonblocking, true),
+            ("read-write", super::open_rw_create, true),
+            ("truncate", super::open_write_truncate, true),
+            ("append", super::open_append_create, true),
+            ("write", super::open_write, true),
+            ("create-new", super::open_create_new, false),
+        ] {
+            let normal = real.join(name);
+            let redirected = outside.join(name);
+            if needs_existing {
+                fs::write(&normal, b"sentinel").unwrap();
+                fs::write(&redirected, b"sentinel").unwrap();
+            }
+
+            open(&normal).unwrap();
+            assert!(open(&link.join(name)).is_err(), "{name} followed symlink");
+            if needs_existing {
+                assert_eq!(fs::read(&redirected).unwrap(), b"sentinel");
+            } else {
+                assert!(!redirected.exists());
+            }
         }
     }
 }
