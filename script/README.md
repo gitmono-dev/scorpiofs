@@ -401,3 +401,11 @@ collect a comparison.
 See [Versioned build worktrees](../docs/worktree-update.md) for the opt-in
 `update_worktrees.py` controller, the same-scope source and Upper contract,
 cross-revision producer reuse, Buck2 consumer and local Orion2 smoke.
+
+For changes between authorized MST/2 snapshots, see
+[Shared lower generations and Buck2 invalidation](../docs/plan/stage1-lower-generations.zh-CN.md).
+Use `scorpio delta` for the verified change set. The opt-in
+`update_worktrees.py --mst2-client` path checks the Git tree, snapshot and
+previous generation before applying the next first-parent update. The
+multi-mount replay requires an isolated Linux VM and a build barrier with
+all writers stopped.
