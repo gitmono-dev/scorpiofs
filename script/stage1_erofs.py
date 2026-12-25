@@ -111,8 +111,8 @@ class Erofs:
         self.meta = dict()
         self.image = None
 
-    def start(self, seed):
-        self.reader.start_source(seed)
+    def start(self, seed, *, series=None):
+        self.reader.start_source(seed, series=series)
         self.cache.mkdir(mode=0o700)
 
     def export(self, *, scope="/project", capture_errors=False):
@@ -156,8 +156,9 @@ class Erofs:
             )
             self.meta.update(hit=receipt, source_hit=source)
 
-    def activate(self, target):
-        self.reader.close()
+    def activate(self, target, *, keep_source=False):
+        if not keep_source:
+            self.reader.close()
         check(
             not target.is_symlink()
             and target.resolve(strict=True) == target

@@ -17,7 +17,7 @@ class Conflict(Exception):
         super().__init__("conflicting paths: " + repr(self.paths))
 
 
-def project(args, old, target):
+def project(args, old, target, *, delta=None):
     """Verify the old projection locally. Only new identities read the new mount."""
     names = sorted(set(os.fsdecode(n) for n in args.paths.read_bytes().split(b"\n") if n))
     if not 1 <= len(names) <= 16384 or args.max_bytes <= 0:
@@ -38,6 +38,13 @@ def project(args, old, target):
         st, data = checked_file(old["lower"], path, args.max_bytes)
         if stat.S_IMODE(st.st_mode) != mode or blob_id(algo, data) != oid:
             raise ValueError(f"previous lower is corrupt: {path!r}")
+        if delta and path in delta.files:
+            from worktree_delta import sha
+
+            previous = delta.files[path][0]
+            if (not previous or (previous.mode, previous.oid) != (mode, oid)
+                    or sha(data) != previous.content):
+                raise ValueError("previous projection differs from MST/2")
         by_id[mode, oid] = path
         sizes[path] = len(data)
 
@@ -62,7 +69,23 @@ def project(args, old, target):
             shutil.copyfile(old["lower"] / src, dst, follow_symlinks=False)
             dst.chmod(identity[0])
     fetched = 0
-    if missing:
+    if delta is not None:
+        if delta.tree != args.tree or old is None:
+            raise ValueError("invalid MST/2 generation")
+        for name in missing:
+            entry = delta.files.get(name)
+            obj = entry[1] if entry else None
+            if obj is None or list((obj.mode, obj.oid)) != rows[name]:
+                raise ValueError("new projection needs an unproved file; create a fresh base")
+            fetched += obj.size
+            if fetched + reused > args.max_bytes:
+                raise ValueError("aggregate input byte budget exceeded")
+            dst = target / name
+            dst.parent.mkdir(exist_ok=True, parents=True)
+            with dst.open("xb") as stream:
+                stream.write(obj.read())
+                os.fchmod(stream.fileno(), obj.mode)
+    elif missing:
         with tempfile.TemporaryDirectory(dir=target.parent) as temp:
             info = stage(args.source, args.repo, args.tree, missing, Path(temp),
                          budget=max(1, args.max_bytes - reused), jobs=args.read_jobs)
@@ -100,6 +123,8 @@ def _decode(value):
 
 def _lower(snapshot, name):
     if name in snapshot["files"]:
+        if "lookup" in snapshot:
+            return snapshot["lookup"](name)
         st, data = checked_file(snapshot["lower"], name, 1 << 30)
         return stat.S_IMODE(st.st_mode), data
 
@@ -199,8 +224,15 @@ def apply_patch(root, patch):
                 os.fchmod(f.fileno(), mode)
 
 
-def capture(upper, lower, limit=16 << 20):
-    """Read the unmounted Linux userxattr Upper. Reject unsupported state."""
+def capture(upper, lower, limit=16 << 20, *, registration=None):
+    """Read a quiescent userxattr upper. Never replay a Git registration."""
+    if registration is not None:
+        # The caller has exclusive use and separately verifies the live link.
+        reg = upper / ".git"
+        st = reg.lstat()
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1
+                or st.st_size > 4096 or os.listxattr(reg) or reg.read_bytes() != registration):
+            raise ValueError("foreign registration")
     patch = {}
     for path in [upper, *upper.rglob("*")]:
         st = path.lstat()
@@ -215,6 +247,8 @@ def capture(upper, lower, limit=16 << 20):
                 raise ValueError(f"cannot replay opaque directory or xattrs: {path.name!r} {attrs}")
             continue
         name = str(path.relative_to(upper))
+        if registration is not None and name == ".git":
+            continue
         _parts(name)
         if (stat.S_ISCHR(st.st_mode) and st.st_rdev == 0
                 or "user.overlay.whiteout" in attrs and stat.S_ISREG(st.st_mode)):

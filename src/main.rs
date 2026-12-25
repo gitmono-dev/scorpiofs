@@ -73,6 +73,22 @@ enum Commands {
         #[arg(long)]
         nydus: PathBuf,
     },
+    /// Export changes between two authorized MST/2 views, leaving the old checkout intact.
+    #[cfg(target_os = "linux")]
+    Delta {
+        /// Same canonical scope used for the base image.
+        scope: String,
+        #[arg(long)]
+        from_view: String,
+        /// Exact snapshot currently mounted by the caller.
+        #[arg(long)]
+        base_snapshot: String,
+        #[arg(long)]
+        view_id: String,
+        /// New directory beneath an absolute, owner-only parent.
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Inspect or validate configuration.
     Config {
         #[command(subcommand)]
@@ -256,6 +272,14 @@ async fn main() {
             cache_dir,
             nydus,
         } => cli::nydus::run(scope, view_id, cache_dir, nydus).await,
+        #[cfg(target_os = "linux")]
+        Commands::Delta {
+            scope,
+            from_view,
+            base_snapshot,
+            view_id,
+            output,
+        } => cli::nydus::delta::run(scope, from_view, base_snapshot, view_id, output).await,
         Commands::Doctor => doctor::run().await,
         Commands::Completions { .. } => unreachable!("handled before config init"),
     };

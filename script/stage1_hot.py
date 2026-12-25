@@ -102,24 +102,33 @@ def link_scratch(release, lib, work, limit_mib=1400):
             new.touch(exist_ok=False)
         else:
             raise ValueError("unexpected seed type")
-        if bind(os.fsencode(old), os.fsencode(new), None, 4096, None):
+        if os.environ.get("SCORPIO_STAGE1_GENERATIONS"):
+            import stage1_scratch
+
+            stage1_scratch.bind(old, new)
+        elif bind(os.fsencode(old), os.fsencode(new), None, 4096, None):
             err = ctypes.get_errno()
             raise OSError(err, os.strerror(err), str(new))
 
     cold = work / "disk-release"
     keep(release, cold)
-    subprocess.run(
-        [
-            "/usr/bin/mount",
-            "-t",
-            "tmpfs",
-            "-o",
-            f"size={limit_mib}M,mode=0700,nodev,nosuid",
-            "tmpfs",
-            release,
-        ],
-        check=True,
-    )
+    if os.environ.get("SCORPIO_STAGE1_GENERATIONS"):
+        from stage1_scratch import tmpfs
+
+        tmpfs(release, limit_mib, execute=True)
+    else:
+        subprocess.run(
+            [
+                "/usr/bin/mount",
+                "-t",
+                "tmpfs",
+                "-o",
+                f"size={limit_mib}M,mode=0700,nodev,nosuid",
+                "tmpfs",
+                release,
+            ],
+            check=True,
+        )
     for p in cold.iterdir():
         if p.name in ("build", "librustc_driver.so"):
             continue

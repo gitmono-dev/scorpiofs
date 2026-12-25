@@ -80,6 +80,15 @@ def checked_copy(src, dst, compare):
 
 
 def _syscall(name, *args):
+    if os.environ.get("SCORPIO_STAGE1_GENERATIONS") and name in ("mount", "umount2"):
+        import stage1_scratch
+
+        path = Path(os.fsdecode(args[0]))
+        if name == "mount" and args[2:] == (None, 4096, None):
+            return stage1_scratch.bind(path, Path(os.fsdecode(args[1])))
+        if name == "umount2" and args[1:] == (0,):
+            return stage1_scratch.unmount(path)
+        raise ValueError("unsupported scratch mount")
     func = getattr(ctypes.CDLL(None, use_errno=True), name)
     if func(*args):
         code = ctypes.get_errno()
@@ -133,18 +142,23 @@ class Window:
         self.counts = Counter()
         self.live = {}
         self.serial = 0
-        sp.run(
-            [
-                "/usr/bin/mount",
-                "-t",
-                "tmpfs",
-                "-o",
-                f"size={mib}M,nodev,nosuid,noexec,mode=0700",
-                "tmpfs",
-                self.root,
-            ],
-            check=True,
-        )
+        if os.environ.get("SCORPIO_STAGE1_GENERATIONS"):
+            from stage1_scratch import tmpfs
+
+            tmpfs(self.root, mib)
+        else:
+            sp.run(
+                [
+                    "/usr/bin/mount",
+                    "-t",
+                    "tmpfs",
+                    "-o",
+                    f"size={mib}M,nodev,nosuid,noexec,mode=0700",
+                    "tmpfs",
+                    self.root,
+                ],
+                check=True,
+            )
         require(
             self.root.is_mount() and shutil.disk_usage(self.root).total <= mib * MIB,
             "unexpected tmpfs",

@@ -20,6 +20,7 @@ mod content;
 mod content_profile;
 mod content_reclaim;
 pub mod coordinator;
+pub mod delta;
 mod descriptor_wire;
 mod directory;
 mod directory_miss;

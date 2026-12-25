@@ -150,7 +150,7 @@ class Monitor:
                 self.vm_peak = max(
                     self.vm_peak, (mem["MemTotal:"] - mem["MemAvailable:"]) * 1024
                 )
-                for name, process in self.services.items():
+                for name, process in list(self.services.items()):
                     try:
                         rss = next(
                             int(row.split()[1])
@@ -186,12 +186,19 @@ def retire_overlay_work(path):
     positively identified whiteout in a fresh, private fixture. No recursive
     privileged cleanup and no changes to permissions or ownership.
     """
-    parent = ROOT / "lab/layout/parts"
+    base = ROOT / "lab/layout"
+    original = path.parents[2] == base / "parts" and path.parts[-3] in {
+        str(i) for i in range(16)
+    }
+    generated = (
+        path.parents[3] == base / "versions"
+        and re.fullmatch(r"g[0-9]{2}", path.parts[-4])
+        and path.parts[-3] in {"delta", *(str(i) for i in range(16))}
+    )
     check(
         path.resolve(strict=True) == path
-        and path.parents[2] == parent
+        and (original or generated)
         and path.parts[-2:] == ("work", "work")
-        and path.parts[-3] in {str(i) for i in range(16)}
         and path.is_dir()
         and path.stat().st_uid == 0
         and not (path.stat().st_mode & 0o777)
@@ -227,7 +234,16 @@ def retire_overlay_work(path):
 
 class Layout:
     def __init__(
-        self, kind, wb, manifest, ref, *, native_dir=None, async_hints=False, refresh_workers=4
+        self,
+        kind,
+        wb,
+        manifest,
+        ref,
+        *,
+        native_dir=None,
+        async_hints=False,
+        refresh_workers=4,
+        generations=False,
     ):
         check(not async_hints or kind == "scorpio", "async hints require a lazy v3 view")
         check(
@@ -235,9 +251,17 @@ class Layout:
             "invalid refresh concurrency",
         )
         self.refresh_workers = refresh_workers
+        self.generations = generations
+        self.reader = None
+        self.series = ROOT / "history.json" if generations else None
+        check(
+            not generations or native_dir and kind in ("erofs", "layerfs"),
+            "generation replay requires a pinned source and supported layout",
+        )
         if native_dir is not None:
             check(
-                kind in ("scorpio", "full", "erofs") and re.fullmatch("[a-z0-9-]+", native_dir),
+                (generations or kind in ("scorpio", "full", "erofs"))
+                and re.fullmatch("[a-z0-9-]+", native_dir),
                 "invalid native client folder",
             )
         self.kind = kind
@@ -258,7 +282,7 @@ class Layout:
         self.bin = ROOT / "layer-dist/bin/layerfs"
         self.daemon = ROOT / "layer-dist/bundle/linux-x86_64/layerfs-daemon"
         check(os.getuid() != 0, "run as an ordinary user")
-        if self.ovl or kind in ("scorpio", "full"):
+        if self.ovl or generations or kind in ("scorpio", "full"):
             check(
                 run("sudo", "-n", "readlink", "/proc/1/ns/mnt")
                 != os.readlink("/proc/self/ns/mnt"),
@@ -305,7 +329,7 @@ class Layout:
                 "LayerFS pin or permissions",
             )
             self.meta["pin"] = pin
-        if kind in ("scorpio", "full", "erofs"):
+        if generations or kind in ("scorpio", "full", "erofs"):
             binary_root = ROOT / native_dir if native_dir else ROOT
             check(
                 binary_root.resolve(strict=True) == binary_root
@@ -313,11 +337,15 @@ class Layout:
                 and not (binary_root.stat().st_mode & 0o022),
                 "unsafe binary root",
             )
-            if kind == "erofs":
+            if self.layer:
+                self.reader = Native(binary_root, self.base, binary_root / "pin.json")
+            elif kind == "erofs":
                 from stage1_erofs import Erofs
 
                 self.erofs = Erofs(binary_root, self.base, manifest)
                 self.meta.update(pin=self.erofs.reader.meta, erofs=self.erofs.meta)
+                if generations:
+                    self.reader = self.erofs.reader
             else:
                 self.native = Native(
                     binary_root,
@@ -328,6 +356,8 @@ class Layout:
                 )
                 self.meta["async_hints"] = async_hints
                 self.meta["pin"] = self.native.meta
+        if generations:
+            self.meta["generations"] = self.reader.meta
         self.meta["refresh_workers"] = refresh_workers
         self.paths = [self.wt / str(i) for i in range(16)]
         self.gitdirs = []
@@ -352,7 +382,7 @@ class Layout:
             return
         anchor(self.db, mkdir(self.seed), self.ref)
         if self.erofs:
-            self.erofs.start(self.seed)
+            self.erofs.start(self.seed, series=self.series)
             self.erofs.materialize()
             shutil.rmtree(self.seed)
         elif self.ovl:
@@ -361,6 +391,8 @@ class Layout:
             run("sudo", "-n", "/usr/bin/mount", "-in", "-o", "remount,bind,ro", self.seed)
             check("ro" in mount(self.seed)[2].split(","), "lower is writable")
         elif self.layer:
+            if self.reader:
+                self.reader.start_source(self.seed, series=self.series)
             mkdir(self.base / "user")
             self.cli("home", "init")
             store = self.cli("store", "create", "bench", "--detail")
@@ -381,17 +413,28 @@ class Layout:
         if self.erofs:
             if reuse:
                 self.erofs.materialize()
-            self.erofs.activate(mkdir(self.seed))
+            self.erofs.activate(mkdir(self.seed), keep_source=self.generations)
         elif reuse and self.layer:
             check(
                 self.cli("branch", "get", PROJECT, "main") == self.meta["main"],
                 "wrong LayerFS base",
             )
 
+        if self.generations:
+            from stage1_generations import initialize
+
+            self.meta["start"] = initialize(self.base, self.kind, self.ref, self.reader)
+            if self.erofs:
+                check(
+                    self.erofs.image["snapshot_id"] == self.meta["start"]["snapshot"],
+                    "MST/2 anchor differs from EROFS",
+                )
+
     def mount_tree(self, p):
         name = f"wt{p.name}"
         registration = self.registrations / p.name
-        (p / ".git").rename(registration)
+        if not (self.generations and self.ovl):
+            (p / ".git").rename(registration)
         check(not any(p.iterdir()), "nonempty mountpoint")
         if self.ovl:
             part = mkdir(self.parts / p.name)
@@ -448,6 +491,20 @@ class Layout:
         self.gitdirs = pool(add, self.paths)
         check(len(set(self.gitdirs)) == len(self.paths), "duplicate worktree")
         if self.mounted_source:
+            if self.generations:
+                if self.layer:
+                    self.cli("branch", "fork", PROJECT, "public", "main")
+                    head = json.loads(self.cli("branch", "get", PROJECT, "public", "--json"))
+                    from worktree_generation import record
+
+                    record(
+                        self.base / "layer.json", dict(commit=head["commit"], revision=self.ref)
+                    )
+                else:
+                    # The group bind is a mount boundary even on the same device.
+                    for p in self.paths:
+                        (p / ".git").rename(self.registrations / p.name)
+                    run("sudo", "-n", "/usr/bin/mount", "-in", "--bind", self.wt, self.wt)
             for p in self.paths:
                 self.mount_tree(p)
 
@@ -482,7 +539,12 @@ class Layout:
                 and command(p, "write-tree") == tree,
                 "worktree drift",
             )
-            command(p, "diff", "--quiet", "HEAD")
+            if self.generations and rev != self.ref:
+                from stage1_generations import verify_private
+
+                verify_private(self.base, p, rev)
+            else:
+                command(p, "diff", "--quiet", "HEAD")
 
         pool(one, self.paths)
         if self.layer:
@@ -498,7 +560,17 @@ class Layout:
 
     def usage(self):
         # Never traverse a FUSE mount or count a lower sixteen times.
+        extra = {}
+        if self.generations:
+            versions = self.base / "versions"
+            extra.update(
+                sealed=du(list(versions.glob("g*/delta/upper"))),
+                retained=du(list(versions.glob("g*/[0-9]*/upper"))),
+                changes=du(list(versions.glob("g*/receipt"))),
+                transport=du([self.reader.home]) if self.layer else 0,
+            )
         return dict(
+            **extra,
             checkouts=du(self.paths) if self.kind == "git" else 0,
             seed=du([self.seed]) if self.kind == "overlay" else 0,
             upper=du([self.parts / p.name / "upper" for p in self.paths]) if self.ovl else 0,
@@ -525,6 +597,14 @@ class Layout:
             elif self.ovl or self.native:
                 run("sudo", "-n", "/usr/bin/umount", p)
             check(not mounted(p), "residual source mount")
+        if self.generations:
+            if self.layer:
+                if self.reader.source is not None:
+                    self.reader.close()
+            else:
+                from stage1_generations import detach_all
+
+                detach_all(self.base)
         if self.native:
             self.native.close()
         if self.ovl and mounted(self.seed):
@@ -573,6 +653,10 @@ class Layout:
                 leftover = self.parts / p.name / "work" / "work"
                 if leftover.is_dir() and not os.access(leftover, os.R_OK | os.X_OK):
                     retire_overlay_work(leftover)
+            if self.generations:
+                for leftover in (self.base / "versions").glob("g*/*/work/work"):
+                    if leftover.is_dir() and not os.access(leftover, os.R_OK | os.X_OK):
+                        retire_overlay_work(leftover)
         shutil.rmtree(self.base)
 
 
@@ -593,6 +677,11 @@ def main():
     ap.add_argument("--pin", type=Path)
     ap.add_argument("--native-dir", help="pinned subdirectory holding the client and fixture")
     ap.add_argument("--async-hints", action="store_true")
+    ap.add_argument(
+        "--generations",
+        action="store_true",
+        help="advance one shared source delta at each quiescent Buck2 barrier",
+    )
     ap.add_argument("--refresh-workers", choices=[4, 16], type=int, default=4)
     ap.add_argument("--observe-pressure", action="store_true")
     ap.add_argument(
@@ -629,6 +718,7 @@ def main():
         native_dir=args.native_dir,
         async_hints=args.async_hints,
         refresh_workers=args.refresh_workers,
+        generations=args.generations,
     )
     if case.erofs or case.layer:
         case.meta["reuse_base"] = args.reuse_base
@@ -637,6 +727,9 @@ def main():
         case.paths = case.paths[:1]
     data = dict(label=args.label, config=case.meta, provision_only=args.provision_only)
     env = {**os.environ, "SCORPIO_STAGE1_TREES": "layout/wt"}
+    check("SCORPIO_STAGE1_GENERATIONS" not in env, "ambient generation override")
+    if args.generations:
+        env["SCORPIO_STAGE1_GENERATIONS"] = args.kind
 
     def log(name, start, end):
         data[name] = between(start, end)
@@ -679,12 +772,14 @@ def main():
                 scorpio=Path("/proc") / str(case.native.service.pid),
                 source=Path("/proc") / str(case.native.source.pid),
             )
+        if case.reader:
+            watch.services["source"] = Path("/proc") / str(case.reader.source.pid)
         middle = sample("import")
         log("import", start, middle)
         case.populate()
         if case.layer:
             (pid,) = layer_daemons(case.home, case.daemon)
-            watch.services = dict(layerfs=pid)
+            watch.services["layerfs"] = pid
         if case.native:
             data["mst_ready"] = case.native.stats()
         ready = sample("worktrees")
@@ -704,6 +799,11 @@ def main():
             data["pressure"] = pressure.finish()
         if case.native:
             data["mst_final"] = case.native.stats()
+        if case.reader:
+            from stage1_native import get
+
+            stats = get(case.reader.url + "/stats")
+            data["mst_final"] = {k: v for k, v in stats.items() if k != "views"}
         case.verify(history[0 if args.provision_only else -1])
         data["bytes"] = case.usage()
         data["complete"] = True

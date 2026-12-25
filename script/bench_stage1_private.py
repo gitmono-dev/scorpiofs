@@ -134,8 +134,25 @@ def measure(lifetime):
     )
     assert len({p.resolve(strict=True) for p in [src, *wts]}) == 17
 
+    generations = os.environ.get("SCORPIO_STAGE1_GENERATIONS")
+    if generations:
+        from stage1_generations import Generations, acknowledge, verify_private
+
+        assert trees == "layout/wt" and public == "buck2" and strategy == "adaptive"
+        assert sys.argv[3:] in (["0", "0"], ["1", "20"])
+
     def validate_checkout(p):
         assert P(git(p, "rev-parse", "--show-toplevel")) == p and (p / ".git").is_file()
+        if generations and p != src:
+            # The enclosing layout has checked out and verified the full
+            # anchor. Through this single-owner barrier only the recorded
+            # private leaf can change. A second full namespace walk would
+            # measure the verifier; audit all paths again after the batch.
+            assert git(p, "rev-parse", "HEAD") == history[0]
+            assert git(p, "write-tree") == git(p, "rev-parse", "HEAD^{tree}")
+            if sys.argv[3] == "1":
+                verify_private(p.parents[1], p, history[0], full=False)
+            return
         assert not set(git(p, "ls-files", "--others").splitlines()) - {".scorpio-compiler-tree"}
         assert not (p / ".scorpio-compiler-tree").is_symlink()
         git(p, "diff", "--quiet", "HEAD")
@@ -400,26 +417,41 @@ def measure(lifetime):
         from stage1_observation import Observation
 
         isolation = ISOLATION
+    cohort = None
+    if generations:
+        assert schedule == "every"
+        if int(a) > 0:
+            cohort = Generations(src, wts, generations)
     for i in range(int(a), int(b) + 1):
         samples.clear()
         rev = history[i]
         if i:
             assert git(src, "rev-parse", rev + "^1") == history[i - 1]
         t = git(src, "rev-parse", rev + "^{tree}")
-        changed = git(src, "diff", "--name-only", history[i - 1], rev).splitlines() if i else []
-        crates = sorted({p.split("/")[1] for p in changed if p.startswith("compiler/")})
+        changed = (
+            git(src, "diff", "--name-only", history[i - 1], rev).splitlines()
+            if i and not cohort
+            else []
+        )
+        update = transition = propagation = None
 
         def checkout(j):
             p = wts[j]
-            if i:
-                assert git(p, "rev-parse", "HEAD") == history[i - 1]
-            git(p, "checkout", "-q", "--detach", rev)
-            assert git(p, "rev-parse", "HEAD") == rev and git(p, "write-tree") == t
-            git(p, "diff-files", "--quiet", "--ignore-submodules=all")
-            clean = (p / leaf).read_text()
-            content, marker = changes(clean, i, j)
+            if cohort:
+                assert (p / leaf).read_bytes() == expected[j]
+                original = clean
+            else:
+                if i:
+                    assert git(p, "rev-parse", "HEAD") == history[i - 1]
+                if not generations:
+                    git(p, "checkout", "-q", "--detach", rev)
+                assert git(p, "rev-parse", "HEAD") == rev and git(p, "write-tree") == t
+                if not generations:
+                    git(p, "diff-files", "--quiet", "--ignore-submodules=all")
+                original = (p / leaf).read_text()
+            content, marker = changes(original, i, j)
             (p / leaf).write_text(content)
-            return clean, content, marker
+            return original, content, marker
 
         os.sync()
         resources = activity(cg)
@@ -440,6 +472,13 @@ def measure(lifetime):
 
             inc = P(env["CARGO_TARGET_DIR"]) / host / "release/incremental"
             hot = stage(inc, order, work, int(os.environ["SCORPIO_HOT_MIB"]))
+        if cohort:
+            parent_source = (src / leaf).read_text()
+            expected = [changes(parent_source, i - 1, j)[0].encode() for j in range(16)]
+            update, transition = cohort.advance(i, history[i - 1], rev, expected)
+            assert update.tree == t
+            changed = update.paths
+        crates = sorted({p.split("/")[1] for p in changed if p.startswith("compiler/")})
         placement = {}
         setup = None
         if assisted and i:
@@ -505,7 +544,10 @@ def measure(lifetime):
         )
         (src / mainname).write_text(projection)
         nodes = graph_inputs(src, rev, order, platform) if arm == "new" else []
-        requests = graph.request(rev, changed) if graph is not None else None
+        if cohort:
+            requests = graph.request_delta(update)
+        else:
+            requests = graph.request(rev, changed) if graph is not None else None
         rule = buildfile(nodes, requests)
         if not (cell / "BUCK").exists() or (cell / "BUCK").read_text() != rule:
             (cell / "BUCK").write_text(rule)
@@ -675,7 +717,8 @@ def measure(lifetime):
                 assert sp.check_output([p, "--version"], cwd=wts[j], env=e).startswith(
                     b"rustc 1.98.0-dev"
                 )
-                (wts[j] / leaf).write_text(clean)
+                if not generations:
+                    (wts[j] / leaf).write_text(clean)
                 return rec
 
             receipts = across(verify)
@@ -713,6 +756,8 @@ def measure(lifetime):
                 if e["event"] == "buck_public" and e["cache"] == "restored"
             }
             dirty = sorted(set(materialized) - restored)
+            if cohort:
+                propagation = graph.complete_delta(materialized, restored)
             if git(src, "rev-parse", "HEAD") != rev:
                 raise ValueError("source changed during execution")
             git(src, "diff-files", "--quiet", "--ignore-submodules=all")
@@ -739,6 +784,8 @@ def measure(lifetime):
             output_state["overlapped_ns"] = watch.elapsed if watch is not None else 0
         if layout and i == int(b):
             layout.verify()
+        if generations:
+            acknowledge(wts[0].parents[1], i, rev, [sha(item[1].encode()) for item in leaves])
         checked = mono() if assisted else validated
         io_parts = None
         if phase == "drain":
@@ -756,6 +803,8 @@ def measure(lifetime):
         key = receipts[0]["dependency"]["sha256"]
         result = dict(
             schedule=schedule,
+            transition=transition,
+            propagation=propagation,
             index_bytes=index_bytes,
             io_parts=io_parts,
             producer="buck2" if native else "cargo",

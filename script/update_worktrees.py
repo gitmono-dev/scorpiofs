@@ -8,7 +8,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -197,7 +196,15 @@ def advance(args, work, pending, consumer_root):
     elif args.expected:
         raise ValueError("missing expected generation")
     start = time.monotonic()
-    new, metrics = project(args, old, pending / "lower")
+    from worktree_delta import resolve_project
+
+    binding, delta = resolve_project(args, work, old)
+    new, metrics = project(args, old, pending / "lower", delta=delta)
+    if binding:
+        new["mst2"] = binding
+    if delta:
+        metrics["transition"] = dict(previous=delta.previous, revision=delta.revision,
+                                     changed=delta.paths, proof=delta.proof)
     metrics["project_s"] = time.monotonic() - start
     t = time.monotonic()
     patches = []
@@ -253,8 +260,14 @@ def main():
     from private_layers import options, validate
     p = argparse.ArgumentParser(description=__doc__)
     options(p)
-    for name in ("state", "paths", "repo", "source"):
+    for name in ("state", "paths", "repo"):
         p.add_argument("--" + name, type=Path, required=True)
+    p.add_argument("--source", type=Path, help="required except for a subsequent MST/2 delta")
+    p.add_argument("--mst2-client", type=Path, help="trusted scorpio executable")
+    p.add_argument("--mst2-config", type=Path, help="configuration for both online resolutions")
+    p.add_argument("--mst2-view", help="target namespace view ID")
+    p.add_argument("--mst2-snapshot", help="target snapshot ID")
+    p.add_argument("--mst2-commit", help="full Git commit for the selected tree")
     p.add_argument("--tree", required=True)
     p.add_argument("--scope", required=True, help="authorized project and policy identity")
     p.add_argument("--expected", help="require the preceding generation UUID")
@@ -274,13 +287,19 @@ def main():
     args.state = args.state.resolve(strict=True)
     if (os.geteuid() == 0 or not args.scope or not 1 <= args.read_jobs <= 16
             or (args.build and not args.command)
-            or args.state.is_relative_to(args.source.resolve(strict=True))
+            or (not args.source and not args.mst2_client)
+            or (args.source and args.state.is_relative_to(args.source.resolve(strict=True)))
             or any(c in str(args.state) for c in ",:\\\n")):
         p.error("use a private safe directory outside source as an ordinary user")
     private_base = None
     if args.build and (args.private_layers or args.tmpfs_upper):
         private_base = read(args.build)["seed"]["base_cache"]
+    # A delta never scans a source mount. Check upper/cache separation
+    # against the Git oracle when no checkout is present.
+    source = args.source
+    args.source = source or args.repo
     validate(args, args.state, private_base)
+    args.source = source
     fd = os.open(args.state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)

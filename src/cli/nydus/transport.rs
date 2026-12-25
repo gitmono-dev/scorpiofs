@@ -13,7 +13,7 @@ const ZERO: [u8; BLOCK] = [0; BLOCK];
 const MAX_BATCH: usize = 128;
 const MAX_BODY: u64 = 7 * 1024 * 1024;
 
-fn path_ok(path: &str) -> bool {
+pub(super) fn path_ok(path: &str) -> bool {
     !path.contains('\0')
         && path
             .split('/')

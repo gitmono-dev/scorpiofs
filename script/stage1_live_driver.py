@@ -89,19 +89,24 @@ class LiveDriver:
             raise
 
     def _attach(self, mib):
-        sp.run(
-            [
-                "/usr/bin/mount",
-                "-t",
-                "tmpfs",
-                "-o",
-                f"size={mib}M,nodev,nosuid,mode=0700",
-                "tmpfs",
-                self.root,
-            ],
-            check=True,
-            env={},
-        )
+        if os.environ.get("SCORPIO_STAGE1_GENERATIONS"):
+            from stage1_scratch import tmpfs
+
+            tmpfs(self.root, mib, execute=True)
+        else:
+            sp.run(
+                [
+                    "/usr/bin/mount",
+                    "-t",
+                    "tmpfs",
+                    "-o",
+                    f"size={mib}M,nodev,nosuid,mode=0700",
+                    "tmpfs",
+                    self.root,
+                ],
+                check=True,
+                env={},
+            )
         self.device = self.root.stat().st_dev
         require(
             self.root.is_mount() and shutil.disk_usage(self.root).total <= self.limit,

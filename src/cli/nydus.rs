@@ -18,6 +18,7 @@ use crate::{
     util::{config, mount_owner::mount_owner},
 };
 
+pub mod delta;
 #[cfg(test)]
 mod tests;
 mod transport;

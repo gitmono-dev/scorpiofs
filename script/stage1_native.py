@@ -66,11 +66,11 @@ class Native:
         self.seen = set()
         self.full = full
 
-    def start_source(self, seed):
+    def start_source(self, seed, *, series=None):
         self.home.mkdir(mode=0o700)
         with (self.home / "source.log").open("x") as f:
             self.source = subprocess.Popen(
-                [self.server, seed],
+                [self.server, seed, *([series] if series is not None else [])],
                 cwd=self.home,
                 env=self.env,
                 stdout=subprocess.PIPE,

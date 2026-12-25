@@ -65,11 +65,96 @@ fn base64(bytes: &[u8]) -> String {
 use std::{fs, os::unix::fs::PermissionsExt};
 #[derive(Default)]
 struct Tree {
+    parent: Option<Arc<Tree>>,
+    removed: std::collections::BTreeSet<String>,
     pages: BTreeMap<String, Vec<Entry>>,
     bodies: BTreeMap<String, Vec<u8>>,
     maps: BTreeMap<String, (ChunkMap, ChunkLeaf)>,
 }
 impl Tree {
+    fn page(&self, key: &str) -> Option<&Vec<Entry>> {
+        if self.removed.contains(key) {
+            return None;
+        }
+        self.pages
+            .get(key)
+            .or_else(|| self.parent.as_ref()?.page(key))
+    }
+    fn body(&self, key: &str) -> &Vec<u8> {
+        assert!(!self.removed.contains(key));
+        self.bodies
+            .get(key)
+            .unwrap_or_else(|| self.parent.as_ref().unwrap().body(key))
+    }
+    fn store_map(&mut self, key: &str, data: &[u8], digest: [u8; 32]) {
+        if data.len() > 262144 {
+            let leaf = ChunkLeaf {
+                page_index: 0,
+                chunk_sha256: data.chunks(CHUNK_SIZE as usize).map(hash).collect(),
+            };
+            let map = ChunkMap::new(digest, data.len() as u64, leaf.leaf_hash().unwrap()).unwrap();
+            assert_eq!(map.page_count, 1);
+            self.maps.insert(key.to_string(), (map, leaf));
+        }
+    }
+    fn chunks_for(&self, key: &str) -> &(ChunkMap, ChunkLeaf) {
+        assert!(!self.removed.contains(key));
+        if self.bodies.contains_key(key) {
+            &self.maps[key]
+        } else {
+            self.parent.as_ref().unwrap().chunks_for(key)
+        }
+    }
+    // The replay changes regular files only in the MST/2 namespace. Keep old
+    // views addressable, sharing all unmodified pages and object bodies.
+    fn patch(&mut self, key: &str, mode: &str, data: &str) {
+        assert!(key.starts_with('/') && checked_wire_path(key).is_ok());
+        let (prefix, tail) = key.rsplit_once('/').unwrap();
+        let mut entry = match mode {
+            "000000" => {
+                self.removed.insert(key.into());
+                None
+            }
+            "100644" | "100755" => {
+                let kind = if mode == "100755" {
+                    EntryKind::Executable
+                } else {
+                    EntryKind::Regular
+                };
+                let bytes = hex::decode(data).unwrap();
+                assert!(bytes.len() <= CHUNK_SIZE as usize);
+                self.store_map(key, &bytes, hash(&bytes));
+                let e = Entry::file(kind, tail.as_bytes(), bytes.len() as u64, hash(&bytes));
+                self.bodies.insert(key.into(), bytes);
+                Some(e)
+            }
+            _ => panic!("unexpected change outside the sealed Rust series"),
+        };
+        let mut path = prefix;
+        let mut name = tail;
+        loop {
+            let dir = if path.is_empty() { "/" } else { path };
+            let mut rows = self.page(dir).cloned().unwrap_or_default();
+            rows.retain(|e| e.name.as_slice() != name.as_bytes());
+            if let Some(e) = entry.take() {
+                rows.push(e);
+            }
+            rows.sort_by(|a, b| a.name.cmp(&b.name));
+            let root = page_id(&Page::build(&rows).unwrap());
+            let empty = rows.is_empty();
+            self.pages.insert(dir.into(), rows);
+            if path.is_empty() {
+                break;
+            }
+            (path, name) = path.rsplit_once('/').unwrap();
+            if empty {
+                self.removed.insert(dir.into());
+            } else {
+                self.removed.remove(dir);
+                entry = Some(Entry::dir(name.as_bytes(), root));
+            }
+        }
+    }
     fn scan(&mut self, dir: &std::path::Path, wire: &str) -> [u8; 32] {
         let mut names = fs::read_dir(dir)
             .unwrap()
@@ -112,16 +197,7 @@ impl Tree {
                 data.len() as u64,
                 digest,
             ));
-            if data.len() > 262144 {
-                let leaf = ChunkLeaf {
-                    page_index: 0,
-                    chunk_sha256: data.chunks(CHUNK_SIZE as usize).map(hash).collect(),
-                };
-                let map =
-                    ChunkMap::new(digest, data.len() as u64, leaf.leaf_hash().unwrap()).unwrap();
-                assert_eq!(map.page_count, 1);
-                self.maps.insert(key.clone(), (map, leaf));
-            }
+            self.store_map(&key, &data, digest);
             self.bodies.insert(key, data);
         }
         let id = page_id(&Page::build(&entries).unwrap());
@@ -131,7 +207,8 @@ impl Tree {
 }
 struct Fixture {
     descriptor: ServingDescriptor,
-    tree: Tree,
+    tree: Arc<Tree>,
+    views: BTreeMap<String, Box<Fixture>>,
     objects: bool,
     authorization_epoch: u64,
     logical: AtomicUsize,
@@ -148,6 +225,16 @@ impl std::ops::Deref for Fixture {
     }
 }
 impl Fixture {
+    fn view(&self, sid: &str) -> &Fixture {
+        if sid == self.sid() {
+            self
+        } else {
+            &self.views[sid]
+        }
+    }
+    fn series(&self) -> impl Iterator<Item = &Fixture> {
+        std::iter::once(self).chain(self.views.values().map(Box::as_ref))
+    }
     fn sid(&self) -> String {
         id(&self.descriptor.snapshot_id().unwrap())
     }
@@ -201,19 +288,26 @@ async fn caps(State(f): State<Arc<Fixture>>) -> Json<Value> {
     Json(value)
 }
 async fn resolve(State(f): State<Arc<Fixture>>, Json(req): Json<Value>) -> Json<Value> {
+    let f = if let Some(view) = req["target"]["view_id"].as_str() {
+        f.series()
+            .find(|v| id(&v.descriptor.namespace_view_id) == view)
+            .expect("unrecognised fixture view")
+    } else {
+        &*f
+    };
     Json(
         json!({"descriptor":{"schema_version":2,"metadata_codec":1,"instance_id":uuid::Uuid::from_bytes(f.descriptor.instance_uuid).to_string(),"namespace_view_id":id(&f.descriptor.namespace_view_id),"scope":"/project","materialization_policy":1,"fs_semantics":1,"access_projection":0,"metadata_root":id(&f.descriptor.metadata_root),"snapshot_id":f.sid()},"publication_sequence":"7","writer_epoch":"3","lease_id":"hydrate-lease","lease_expires_at":"2099-01-01T00:00:00Z","authorization_epoch":f.authorization_epoch.to_string(),"resolved_at":"2026-10-05T00:00:00Z","delivery":req["delivery"]}),
     )
 }
 async fn metadata(State(f): State<Arc<Fixture>>, Path(sid): Path<String>, body: Bytes) -> Response {
-    assert_eq!(sid, f.sid());
+    let f = f.view(&sid);
     f.metadata_calls.fetch_add(1, Ordering::SeqCst);
     let value: Value = serde_json::from_slice(&body).unwrap();
     let items = value["items"].as_array().unwrap();
     let mut unique = BTreeMap::new();
     for item in items {
         let route: Vec<u8> = serde_json::from_value(item["route"].clone()).unwrap();
-        let entries = &f.pages[item["directory_path"].as_str().unwrap()];
+        let entries = f.page(item["directory_path"].as_str().unwrap()).unwrap();
         let pages = Page::pages_along_route(entries, &route).unwrap();
         assert_eq!(item["expected_digest"], id(&page_id(pages.last().unwrap())));
         for bytes in pages {
@@ -247,7 +341,7 @@ async fn metadata(State(f): State<Arc<Fixture>>, Path(sid): Path<String>, body: 
     f.frame_response(&body, bytes)
 }
 async fn objects(State(f): State<Arc<Fixture>>, Path(sid): Path<String>, body: Bytes) -> Response {
-    assert_eq!(sid, f.sid());
+    let f = f.view(&sid);
     assert!(f.objects);
     f.object_calls.fetch_add(1, Ordering::SeqCst);
     let value: Value = serde_json::from_slice(&body).unwrap();
@@ -259,7 +353,7 @@ async fn objects(State(f): State<Arc<Fixture>>, Path(sid): Path<String>, body: B
             Ok(path) => path,
             Err(response) => return response.into_response(),
         };
-        let bytes = &f.bodies[path];
+        let bytes = f.body(path);
         assert_eq!(item["expected_digest"], digest_of(bytes));
         let digest = hash(bytes);
         f.distinct
@@ -317,13 +411,15 @@ async fn objects(State(f): State<Arc<Fixture>>, Path(sid): Path<String>, body: B
 }
 async fn map(
     State(f): State<Arc<Fixture>>,
+    Path(sid): Path<String>,
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Response {
+    let f = f.view(&sid);
     let path = match checked_wire_path(&query["path"]) {
         Ok(path) => path,
         Err(response) => return response.into_response(),
     };
-    let (map, _) = &f.maps[path];
+    let (map, _) = f.chunks_for(path);
     assert_eq!(query["expected_digest"], id(&map.file_content_id));
     Json(
             json!({"snapshot_id":f.sid(),"path":path,"map":{"schema_version":2,"file_content_id":id(&map.file_content_id),"file_size":map.file_size.to_string(),"chunk_size":CHUNK_SIZE,"chunk_count":map.chunk_count.to_string(),"page_count":"1","pages_root":id(&map.pages_root),"map_id":id(&map.map_id())}}),
@@ -331,20 +427,23 @@ async fn map(
 }
 async fn leaf(
     State(f): State<Arc<Fixture>>,
+    Path(sid): Path<String>,
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Response {
+    let f = f.view(&sid);
     let path = match checked_wire_path(&query["path"]) {
         Ok(path) => path,
         Err(response) => return response.into_response(),
     };
-    let (map, leaf) = &f.maps[path];
+    let (map, leaf) = f.chunks_for(path);
     assert_eq!(query["map_id"], id(&map.map_id()));
     assert_eq!(query["page_index"], "0");
     Json(
             json!({"map_id":id(&map.map_id()),"page_index":"0","leaf_base64":base64(&leaf.encode().unwrap()),"proof":[]}),
         ).into_response()
 }
-async fn chunks(State(f): State<Arc<Fixture>>, body: Bytes) -> Response {
+async fn chunks(State(f): State<Arc<Fixture>>, Path(sid): Path<String>, body: Bytes) -> Response {
+    let f = f.view(&sid);
     let value: Value = serde_json::from_slice(&body).unwrap();
     let items = value["items"].as_array().unwrap();
     assert_eq!(items.len(), 1);
@@ -353,12 +452,9 @@ async fn chunks(State(f): State<Arc<Fixture>>, body: Bytes) -> Response {
         Ok(path) => path,
         Err(response) => return response.into_response(),
     };
-    let (map, _) = &f.maps[path];
+    let (map, _) = f.chunks_for(path);
     let index: usize = item["chunk_index"].as_str().unwrap().parse().unwrap();
-    let bytes = f.bodies[path]
-        .chunks(CHUNK_SIZE as usize)
-        .nth(index)
-        .unwrap();
+    let bytes = f.body(path).chunks(CHUNK_SIZE as usize).nth(index).unwrap();
     assert_eq!(item["expected_digest"], id(&map.file_content_id));
     assert_eq!(item["map_id"], id(&map.map_id()));
     f.chunk_calls.fetch_add(1, Ordering::SeqCst);
@@ -381,14 +477,16 @@ async fn chunks(State(f): State<Arc<Fixture>>, body: Bytes) -> Response {
 }
 async fn blob(
     State(f): State<Arc<Fixture>>,
+    Path(sid): Path<String>,
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Response {
+    let f = f.view(&sid);
     let path = match checked_wire_path(&query["path"]) {
         Ok(path) => path,
         Err(response) => return response.into_response(),
     };
     f.raw_calls.fetch_add(1, Ordering::SeqCst);
-    let bytes = &f.bodies[path];
+    let bytes = f.body(path);
 
     f.logical.fetch_add(bytes.len(), Ordering::Relaxed);
     Response::builder()
@@ -398,16 +496,43 @@ async fn blob(
 }
 
 async fn stats(State(f): State<Arc<Fixture>>) -> Json<Value> {
-    let keys = f.distinct.lock().unwrap();
+    let mut keys = BTreeMap::new();
+    let mut views = BTreeMap::new();
+    for fixture in f.series() {
+        views.insert(id(&fixture.descriptor.namespace_view_id), fixture.sid());
+        for (digest, (len, n)) in fixture.distinct.lock().unwrap().iter() {
+            keys.entry(*digest).or_insert((*len, 0usize)).1 += *n;
+        }
+    }
     let mut buckets = BTreeMap::new();
     for (_, n) in keys.values() {
         *buckets.entry(*n).or_insert(0usize) += 1;
     }
     Json(
-        json!({"unique_objects":keys.len(),"unique_bytes":keys.values().map(|(s,_)| s).sum::<usize>(),"object_items":keys.values().map(|(_,n)| n).sum::<usize>(),"freq":buckets,"content_bytes":f.logical.load(Ordering::Relaxed),
-    "objects":f.object_calls.load(Ordering::Relaxed),"chunk":f.chunk_calls.load(Ordering::Relaxed),
-    "raw":f.raw_calls.load(Ordering::Relaxed),"meta":f.metadata_calls.load(Ordering::Relaxed)}),
+        json!({"views":views,"unique_objects":keys.len(),"unique_bytes":keys.values().map(|(s,_)| s).sum::<usize>(),"object_items":keys.values().map(|(_,n)| n).sum::<usize>(),"freq":buckets,"content_bytes":f.series().map(|v| v.logical.load(Ordering::Relaxed)).sum::<usize>(),
+    "objects":f.series().map(|v| v.object_calls.load(Ordering::Relaxed)).sum::<usize>(),"chunk":f.series().map(|v| v.chunk_calls.load(Ordering::Relaxed)).sum::<usize>(),
+    "raw":f.series().map(|v| v.raw_calls.load(Ordering::Relaxed)).sum::<usize>(),"meta":f.series().map(|v| v.metadata_calls.load(Ordering::Relaxed)).sum::<usize>()}),
     )
+}
+fn make(tree: Arc<Tree>, root: [u8; 32], view: [u8; 32]) -> Fixture {
+    Fixture {
+        descriptor: ServingDescriptor {
+            instance_uuid: [0x11; 16],
+            namespace_view_id: view,
+            scope: "/project".into(),
+            metadata_root: root,
+        },
+        tree,
+        views: Default::default(),
+        objects: true,
+        authorization_epoch: 11,
+        logical: 0.into(),
+        object_calls: 0.into(),
+        distinct: Default::default(),
+        chunk_calls: 0.into(),
+        raw_calls: 0.into(),
+        metadata_calls: 0.into(),
+    }
 }
 #[tokio::main(worker_threads = 4)]
 async fn main() {
@@ -419,23 +544,27 @@ async fn main() {
         tree.pages.len(),
         tree.maps.len()
     );
-    let fixture = Arc::new(Fixture {
-        descriptor: ServingDescriptor {
-            instance_uuid: [0x11; 16],
-            namespace_view_id: [0x22; 32],
-            scope: "/project".into(),
-            metadata_root: root,
-        },
-        tree,
-        objects: true,
-        authorization_epoch: 11,
-        logical: 0.into(),
-        object_calls: 0.into(),
-        distinct: Default::default(),
-        chunk_calls: 0.into(),
-        raw_calls: 0.into(),
-        metadata_calls: 0.into(),
-    });
+    let mut fixture = make(Arc::new(tree), root, [0x22; 32]);
+    if let Some(input) = std::env::args().nth(2) {
+        type Step = (String, Vec<(String, String, String)>);
+        let steps: Vec<Step> = serde_json::from_slice(&fs::read(input).unwrap()).unwrap();
+        assert!(steps.len() <= 64);
+        let mut parent = fixture.tree.clone();
+        for (view, edits) in steps {
+            let mut tree = Tree {
+                parent: Some(parent),
+                ..Tree::default()
+            };
+            for (key, mode, data) in edits {
+                tree.patch(&key, &mode, &data);
+            }
+            let root = page_id(&Page::build(tree.page("/").unwrap()).unwrap());
+            parent = Arc::new(tree);
+            let next = make(parent.clone(), root, parse_digest(&view).unwrap());
+            assert!(fixture.views.insert(next.sid(), Box::new(next)).is_none());
+        }
+    }
+    let fixture = Arc::new(fixture);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     println!("http://{}", listener.local_addr().unwrap());
     let app = Router::new()

@@ -6,6 +6,7 @@ bootstrap. Numeric Cargo jobserver descriptors cannot cross into Buck.
 
 import ast
 import json
+import re
 from pathlib import Path
 import subprocess
 
@@ -16,10 +17,29 @@ from stage1_public import digest as file_hash, require
 DRIVER = "rustc_driver"
 
 
+def exec_records(stream):
+    """Rejoin only a matching PID's interrupted strace -f execve syscall."""
+    pending = {}
+    for line in stream:
+        split = re.fullmatch(r"(\d+)\s+(execve\(.*) <unfinished \.\.\.>\s*", line)
+        if split:
+            pid, prefix = split.groups()
+            require(pid not in pending, "overlapping execve for one process")
+            pending[pid] = prefix
+            continue
+        resumed = re.fullmatch(r"(\d+)\s+<\.\.\. execve resumed>(.*)\n?", line)
+        if resumed:
+            pid, suffix = resumed.groups()
+            require(pid in pending, "missing start of execve")
+            line = pending.pop(pid) + suffix
+        yield line
+    require(not pending, "incomplete execve at end of trace")
+
+
 def captures(trace, compiler, selection):
     plans = {}
     with trace.open() as fp:
-        for line in fp:
+        for line in exec_records(fp):
             if "execve(" not in line or '"--crate-name"' not in line:
                 continue
             if not line.rstrip().endswith("= 0"):
@@ -184,6 +204,31 @@ def select(jobs, changed, base, current, active):
     return result
 
 
+def invalidated(jobs, changed, before, current):
+    """Track *this* transition separately from the monotone promoted set.
+
+    The path proof and Git package objects must agree. Existing Buck targets
+    stay bound across a revert. A candidate is not authority to skip a build:
+    Buck2 still evaluates the declared source key and compiler-issued edges.
+    """
+    changed_packages = {
+        package(path)
+        for path in changed
+        if path.startswith(("compiler/", "library/proc_macro/"))
+    }
+    changed_trees = {
+        k for k in before.keys() | current.keys() if before.get(k) != current.get(k)
+    }
+    require(changed_packages == changed_trees, "delta disagrees with compiler trees")
+    deps = {c: set(job["deps"]) for c, job in jobs.items() if c != DRIVER}
+    direct = {c for c in deps if changed_packages.intersection(jobs[c]["packages"])}
+    affected = direct.copy()
+    for c in ordered(deps, deps):
+        if affected.intersection(deps[c]):
+            affected.add(c)
+    return direct, affected
+
+
 class PublicGraph:
     def __init__(
         self,
@@ -202,6 +247,10 @@ class PublicGraph:
         self.src = src
         self.profile, self.jobs = recipes(trace, src, lib, stage, index.data, platform)
         self.anchor = trees(src, revision)
+        self.revision = revision
+        self.current = self.anchor
+        self.pending = None
+        self.bindings = {}
         require(not links or cache is not None, "link cache requires a bootstrap domain")
         if cache is not None:
             from stage1_object import HEX
@@ -231,6 +280,48 @@ class PublicGraph:
     def request(self, revision, changed):
         units = select(self.jobs, changed, self.anchor, trees(self.src, revision), self.active)
         return self.profile, units
+
+    def request_delta(self, update):
+        """Use the exact published paths for the next Buck2 analysis."""
+        require(
+            self.pending is None and update.previous == self.revision, "stale Buck2 transition"
+        )
+        current = trees(self.src, update.revision)
+        direct, affected = invalidated(self.jobs, update.paths, self.current, current)
+        # Activate only the new reverse closure, retaining prior providers.
+        # select also rechecks sealed inputs, package removals and generated code.
+        active = set(self.active)
+        units = select(self.jobs, update.paths, self.current, current, active)
+        require(active == self.active | affected, "under-specified public dependencies")
+        bindings = {row[0]: row for row in units}
+        require(
+            all(self.bindings.get(c) == bindings[c] for c in active - affected),
+            "unaffected provider changed key",
+        )
+        self.active = active
+        self.pending = (update, current, bindings, direct, affected)
+        return self.profile, units
+
+    def complete_delta(self, materialized, restored):
+        update, current, bindings, direct, affected = self.pending
+        ran = set(materialized) - {DRIVER}
+        require(
+            ran <= affected and set(restored) <= set(materialized),
+            "Buck2 action outside the proved reverse closure",
+        )
+        self.current, self.bindings = current, bindings
+        self.revision, self.pending = update.revision, None
+        return dict(
+            direct=sorted(direct),
+            downstream=sorted(affected - direct),
+            materialized=sorted(ran),
+            pruned=sorted(affected - ran),
+            restored=sorted(ran & set(restored)),
+            compiled=sorted(ran - set(restored)),
+            driver=DRIVER in materialized,
+            driver_restored=DRIVER in restored,
+            binding=digest([self.profile, sorted(bindings.values())]),
+        )
 
     def validate(self, events, index, expected_driver):
         ran = [e["name"] for e in events if e["event"] == "buck_public"]
