@@ -1,7 +1,12 @@
 //! Fixed-view, domain-local small-file owners for real v3 workspace stores.
-//! The cache shares content bytes, never membership evidence or inode identity.
+//! Only exact immutable data is shared, never membership evidence or inode identity.
 
+mod facts;
+mod page_hints;
+mod shared;
 use std::{mem::size_of, sync::Arc};
+
+pub(crate) use shared::SharedObjects;
 
 use super::{
     cas_content::VerifiedCasContent,
@@ -101,6 +106,12 @@ impl StoreSmallCache {
             clock: 0,
             _reservation: reservation,
         })
+    }
+
+    pub(super) fn discard_idle(&mut self) {
+        self.entries.clear();
+        self.retained_bytes = 0;
+        self.clock = 0;
     }
 
     fn remove(&mut self, index: usize) -> Entry {

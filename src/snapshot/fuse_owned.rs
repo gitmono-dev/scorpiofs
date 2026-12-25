@@ -107,6 +107,11 @@ impl<T: CacheEntry> FixedCache<T> {
             len: 0,
         }
     }
+    pub(super) fn discard_idle(&mut self) {
+        self.entries[..self.len].fill_with(|| None);
+        self.len = 0;
+    }
+
     fn remove(&mut self, index: usize) -> T {
         let entry = self.entries[index].take().unwrap();
         for slot in index..self.len - 1 {

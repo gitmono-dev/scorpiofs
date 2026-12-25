@@ -568,6 +568,42 @@ impl ScopeCache {
         write_atomic(&self.dir.join("pages"), &hex::encode(id), bytes)
     }
 
+    /// The reader has checked membership, digest and decoding for every page.
+    /// Keep the loose layout for lazy readers and cross-snapshot reuse.
+    pub(super) fn put_verified_pages(
+        &self,
+        pages: &[([u8; 32], impl AsRef<[u8]>)],
+    ) -> Result<(), SnapshotError> {
+        let Some((first, _)) = pages.first() else {
+            return Ok(());
+        };
+        let dir = self.dir.join("pages");
+        let _cache_io = super::cache_retention::io_guard(&dir)?;
+        secure_fs::create_dir_all_no_symlink(&dir).map_err(io_err)?;
+        let size = pages
+            .iter()
+            .try_fold(0u64, |n, (_, data)| {
+                n.checked_add(data.as_ref().len() as u64)
+            })
+            .ok_or_else(|| {
+                SnapshotError::new(SnapshotErrorCode::LimitExceeded, "page batch size overflow")
+            })?;
+        let first = hex::encode(first);
+        let admission = super::cache_retention::WriteAdmission::begin_page_batch(
+            &dir,
+            &first,
+            size,
+            pages.len(),
+        )?;
+        let tmp = temporary_path(&dir, &first, admission.as_ref());
+        for (id, bytes) in pages {
+            // Each successful rename vacates the temporary name. Never open
+            // the published inode for writing, even on a concurrent cache hit.
+            publish(&dir, &hex::encode(id), bytes.as_ref(), &tmp)?;
+        }
+        Ok(())
+    }
+
     /// Read a page and re-hash it: existence alone is not evidence, because
     /// the store is plain files that a crash, a GC or a tamperer can damage.
     pub fn read_page_verified(&self, page_id: &str) -> Result<Option<Vec<u8>>, SnapshotError> {
@@ -1268,9 +1304,9 @@ impl SnapshotPageSource for IncrementalSync<'_> {
         Ok(bytes)
     }
 
-    fn received_page(&mut self, id: &str, bytes: &[u8]) -> Result<(), SnapshotError> {
-        self.cache.put_page(id, bytes)?;
-        self.meters.fetched_pages += 1;
+    fn received_pages(&mut self, pages: &[([u8; 32], Vec<u8>)]) -> Result<(), SnapshotError> {
+        self.cache.put_verified_pages(pages)?;
+        self.meters.fetched_pages += pages.len() as u64;
         Ok(())
     }
 }
@@ -1297,8 +1333,16 @@ fn write_atomic(dir: &Path, name: &str, data: &[u8]) -> Result<(), SnapshotError
     let _cache_io = super::cache_retention::io_guard(dir)?;
     secure_fs::create_dir_all_no_symlink(dir).map_err(io_err)?;
     let admission = super::cache_retention::WriteAdmission::begin(dir, name, data.len() as u64)?;
-    let tmp = admission
-        .as_ref()
+    let tmp = temporary_path(dir, name, admission.as_ref());
+    publish(dir, name, data, &tmp)
+}
+
+fn temporary_path(
+    dir: &Path,
+    name: &str,
+    admission: Option<&super::cache_retention::WriteAdmission>,
+) -> PathBuf {
+    admission
         .map(|admission| admission.temporary_path())
         .unwrap_or_else(|| {
             dir.join(format!(
@@ -1306,22 +1350,25 @@ fn write_atomic(dir: &Path, name: &str, data: &[u8]) -> Result<(), SnapshotError
                 std::process::id(),
                 uuid::Uuid::new_v4()
             ))
-        });
+        })
+}
+
+fn publish(dir: &Path, name: &str, data: &[u8], tmp: &Path) -> Result<(), SnapshotError> {
+    let mut f = secure_fs::open_create_new(tmp).map_err(io_err)?;
     let result = (|| {
         use std::io::Write as _;
-        let mut f = secure_fs::open_create_new(&tmp).map_err(io_err)?;
         f.write_all(data).map_err(io_err)?;
         f.sync_all().map_err(io_err)?;
         #[cfg(test)]
         tests::before_index_rename(dir, name)?;
         #[cfg(test)]
         page_write_hooks::before_rename(&dir.join(name))?;
-        fs::rename(&tmp, dir.join(name)).map_err(io_err)
+        fs::rename(tmp, dir.join(name)).map_err(io_err)
     })();
     if result.is_err() {
         // Leave the published index intact when preparation fails. A
         // leftover temporary file is not a reusable closure record.
-        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(tmp);
     }
     result
 }

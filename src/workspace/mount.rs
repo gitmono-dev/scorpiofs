@@ -131,17 +131,15 @@ impl WorkspaceMount {
         // teardown. It must not become a successful metadata-ready response.
         let identity = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                match tokio::fs::metadata(&self.mountpoint).await {
-                    Ok(meta) if meta.is_dir() && kernel_mount_present(&self.mountpoint)? => {
-                        use std::os::unix::fs::MetadataExt;
-                        return Ok((meta.dev(), meta.ino()));
+                if let Some(identity) =
+                    probe_mount_root(self.mountpoint.clone(), kernel_mount_present).await?
+                {
+                    // The mount may have appeared between metadata and statfs.
+                    if identity != self.plain_identity {
+                        return Ok::<_, std::io::Error>(identity);
                     }
-                    Ok(meta) if meta.is_dir() => {
-                        tokio::time::sleep(Duration::from_millis(20)).await
-                    }
-                    Ok(_) => return Err(std::io::Error::other("mounted root is not a directory")),
-                    Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
                 }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
@@ -159,6 +157,21 @@ impl WorkspaceMount {
         self.fence().seal().await?;
         self.overlay.inner().recover_all_copyups().await?;
         self.fence().seal().await
+    }
+
+    async fn detach_remaining_mount(&self) -> std::io::Result<()> {
+        // An external detach makes fusermount3 -u fail. Do not ask it to
+        // detach an already exposed plain directory again. Require a known
+        // mounted generation, its exact original inode and a fresh kernel
+        // check. The fence, worker drain and final private-path checks still
+        // run before the owner can retire.
+        #[cfg(target_os = "linux")]
+        if self.mounted_identity.is_some()
+            && plain_mountpoint_visible(self.mountpoint.clone(), self.plain_identity).await?
+        {
+            return Ok(());
+        }
+        fuse_platform::unmount_path(&self.mountpoint, true).await
     }
 
     /// End all native capabilities before a final dirty check or any removal.
@@ -183,10 +196,10 @@ impl WorkspaceMount {
             self.retry_unmount = true;
             match tokio::time::timeout(Duration::from_millis(1200), handle.unmount()).await {
                 Ok(Ok(())) => Ok(()),
-                Ok(Err(_)) | Err(_) => fuse_platform::unmount_path(&self.mountpoint, true).await,
+                Ok(Err(_)) | Err(_) => self.detach_remaining_mount().await,
             }
         } else if self.retry_unmount {
-            fuse_platform::unmount_path(&self.mountpoint, true).await
+            self.detach_remaining_mount().await
         } else {
             Ok(())
         };
@@ -202,6 +215,35 @@ impl WorkspaceMount {
         self.retry_unmount = false;
         Ok(())
     }
+}
+
+// Both metadata and statfs can call back into this very FUSE session. An
+// inline statfs parks the last Tokio worker on a single-CPU cgroup, so neither
+// the FUSE request nor the mount timeout can make progress. Keep both syscalls
+// on the blocking pool, with the timeout and retries on the async worker.
+async fn probe_mount_root(
+    path: PathBuf,
+    present: impl FnOnce(&Path) -> std::io::Result<bool> + Send + 'static,
+) -> std::io::Result<Option<(u64, u64)>> {
+    tokio::task::spawn_blocking(move || {
+        use std::os::unix::fs::MetadataExt;
+
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            return Ok(None);
+        };
+        if !meta.is_dir() {
+            return Err(std::io::Error::other("mounted root is not a directory"));
+        }
+        Ok(present(&path)?.then_some((meta.dev(), meta.ino())))
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+#[cfg(target_os = "linux")]
+async fn plain_mountpoint_visible(path: PathBuf, original: (u64, u64)) -> std::io::Result<bool> {
+    let plain = probe_mount_root(path, |p| kernel_mount_present(p).map(|live| !live)).await?;
+    Ok(plain == Some(original))
 }
 
 fn kernel_mount_present(path: &Path) -> std::io::Result<bool> {
@@ -223,5 +265,72 @@ fn kernel_mount_present(path: &Path) -> std::io::Result<bool> {
     #[cfg(not(target_os = "linux"))]
     {
         Ok(fuse_platform::is_mounted(path))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{io, os::unix::fs::MetadataExt};
+
+    use super::probe_mount_root;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn detached_mount_requires_the_original_plain_directory() {
+        let base = tempfile::tempdir().unwrap();
+        let path = base.path().join("mount");
+        std::fs::create_dir(&path).unwrap();
+        let meta = path.metadata().unwrap();
+        let inode = (meta.dev(), meta.ino());
+        let check = || super::plain_mountpoint_visible(path.clone(), inode);
+        assert!(check().await.unwrap());
+        let old = base.path().join("old");
+        std::fs::rename(&path, &old).unwrap();
+        assert!(!check().await.unwrap());
+        std::fs::create_dir(&path).unwrap();
+        assert!(!check().await.unwrap());
+        std::fs::remove_dir(&path).unwrap();
+        std::os::unix::fs::symlink(&old, &path).unwrap();
+        assert!(check().await.is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn mount_probe_keeps_the_fuse_dispatcher_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = dir.path().metadata().unwrap();
+        let dispatcher = std::thread::current().id();
+        let got = probe_mount_root(dir.path().to_owned(), move |_| {
+            assert_ne!(dispatcher, std::thread::current().id());
+            Ok(true)
+        })
+        .await
+        .unwrap();
+        assert_eq!(got, Some((meta.dev(), meta.ino())));
+    }
+
+    #[tokio::test]
+    async fn mount_probe_distinguishes_retry_from_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_owned();
+        assert_eq!(
+            probe_mount_root(path.clone(), |_| Ok(false)).await.unwrap(),
+            None
+        );
+        let err = probe_mount_root(
+            path.clone(),
+            |_| Err(io::ErrorKind::PermissionDenied.into()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        let other = path.join("entry");
+        assert_eq!(
+            probe_mount_root(other.clone(), |_| unreachable!())
+                .await
+                .unwrap(),
+            None
+        );
+        std::os::unix::fs::symlink(&path, &other).unwrap();
+        assert!(probe_mount_root(other, |_| unreachable!()).await.is_err());
     }
 }

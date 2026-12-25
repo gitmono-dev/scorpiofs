@@ -40,7 +40,7 @@ use crate::{
             ContentEntry, OnlineContentEntry, OnlineFuseCache, OnlineRangeEntry, OwnedFuseCache,
             RangeEntry, ReplyAdmission, StoreRangeCache,
         },
-        fuse_store::{ContentKey, StoreContent, StoreSmallCache},
+        fuse_store::{ContentKey, SharedObjects, StoreContent, StoreSmallCache},
         online_file::OnlineSnapshotFile,
         proven_file::{ProvenDirectoryEntries, ProvenSnapshotDirectory},
         ContentBudgetLimits, FileMembershipError, MetadataProofLimits, OwnedChunkedFile,
@@ -59,22 +59,22 @@ pub(crate) const TTL: Duration = Duration::from_secs(60);
 
 const PAGE_LEARNING_JOBS: usize = 4;
 
-struct PageLearningAdmission {
+struct PageLearning {
+    hints: AdmittedPages,
     _job: tokio::sync::OwnedSemaphorePermit,
-    _payload: Reservation,
 }
 
-struct AdmittedPages {
-    // Field order frees every retained payload before refunding its credits,
-    // including failures before the first page write and unwinding.
+pub(super) struct AdmittedPages {
+    // Keep the payload charged through the last IO owner or in-flight reader.
+    // The blocking-job permit, in contrast, is only needed for disk IO.
     pages: BTreeMap<String, Vec<u8>>,
-    _admission: PageLearningAdmission,
+    _payload: Reservation,
 }
 
 fn admit_page_learning(
     reader: &SnapshotReader,
     pages: BTreeMap<String, Vec<u8>>,
-) -> std::result::Result<AdmittedPages, SnapshotError> {
+) -> std::result::Result<PageLearning, SnapshotError> {
     static JOBS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
     let jobs = JOBS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(PAGE_LEARNING_JOBS)));
     let limit = || {
@@ -91,12 +91,12 @@ fn admit_page_learning(
     let payload = reader
         .content_scope
         .reserve(BudgetClass::Construction, payload_bytes)?;
-    Ok(AdmittedPages {
-        pages,
-        _admission: PageLearningAdmission {
-            _job: job,
+    Ok(PageLearning {
+        hints: AdmittedPages {
+            pages,
             _payload: payload,
         },
+        _job: job,
     })
 }
 
@@ -134,8 +134,15 @@ impl std::ops::Deref for FileNode {
 
 #[derive(Clone)]
 pub(crate) enum Node {
-    Dir(DirNode),
+    Dir(Box<DirNode>),
     File(FileNode),
+}
+
+impl Node {
+    // Keep the common file entry small in every inode table slot.
+    fn directory(dir: DirNode) -> Self {
+        Self::Dir(Box::new(dir))
+    }
 }
 
 struct State {
@@ -151,6 +158,34 @@ struct State {
     lazy: bool,
     /// None for legacy file-only manifests, which cannot prove namespace absence.
     namespace_scope: Option<String>,
+}
+
+impl State {
+    fn mounted(self) -> Arc<StdMutex<Self>> {
+        let stored = self.store_small.is_some() || self.store_ranges.is_some();
+        let cache = Arc::new(StdMutex::new(self));
+        if stored {
+            super::content::track_cache(&cache);
+        }
+        cache
+    }
+}
+
+impl super::content_reclaim::Discardable for StdMutex<State> {
+    fn discard_idle(&self) {
+        // A request or a kernel reply may still own these bytes. Only
+        // dropping the last owner releases its reservation. Never remove
+        // namespace entries or any other view's proof or durable pin.
+        let Ok(mut state) = self.try_lock() else {
+            return;
+        };
+        if let Some(cache) = &mut state.store_small {
+            cache.discard_idle();
+        }
+        if let Some(cache) = &mut state.store_ranges {
+            cache.ranges.discard_idle();
+        }
+    }
 }
 
 struct LocalCasScope {
@@ -340,14 +375,21 @@ pub struct Mst2Fuse {
     store: Option<Arc<DurableStore>>,
     /// Hints only, in the real owned workspace's authorized scope directory.
     scope_pages: Option<ScopeCache>,
+    async_hints: bool,
+    shared_objects: Option<Arc<SharedObjects>>,
     /// Retained for all reads of one local mount; no reader or wire fallback.
     local_cas: Option<LocalCasScope>,
-    state: StdMutex<State>,
+    state: Arc<StdMutex<State>>,
     metadata_limits: MetadataProofLimits,
     directory_loads: Arc<StdMutex<HashMap<Inode, Arc<DirectoryLoadGate>>>>,
 }
 
 impl Mst2Fuse {
+    pub(crate) fn with_async_hints(mut self, enabled: bool) -> Self {
+        self.async_hints = enabled;
+        self
+    }
+
     pub(crate) fn with_read_profile(mut self, profile: Option<Arc<ReadProfile>>) -> Self {
         self.read_profile = profile;
         self
@@ -508,7 +550,8 @@ impl Mst2Fuse {
         let budget = ContentBudget::new(ContentBudgetLimits::default());
         let small = StoreSmallCache::new(&budget)?;
         let workers = budget.cas_workers();
-        self.state.get_mut().unwrap().store_small = Some(small);
+        self.state.lock().unwrap().store_small = Some(small);
+        super::content::track_cache(&self.state);
         self.local_cas = Some(LocalCasScope {
             budget,
             workers,
@@ -519,7 +562,7 @@ impl Mst2Fuse {
 
     // Called only after a public constructor's completed fixed-SID JSON
     // manifest walk. Raw metadata builders cannot mint this online binding.
-    fn with_online_paths(mut self) -> std::result::Result<Self, SnapshotError> {
+    fn with_online_paths(self) -> std::result::Result<Self, SnapshotError> {
         let reader = self.reader.as_ref().ok_or_else(|| {
             SnapshotError::new(
                 SnapshotErrorCode::Internal,
@@ -534,7 +577,7 @@ impl Mst2Fuse {
         }
         reader.local_lease_status()?;
         let cache = OnlineFuseCache::new(reader)?;
-        let state = self.state.get_mut().unwrap();
+        let mut state = self.state.lock().unwrap();
         for node in state.nodes.values_mut() {
             if let Node::File(file) = node {
                 file.online_file = Some(OnlineSnapshotFile::from_manifest_file(
@@ -550,6 +593,7 @@ impl Mst2Fuse {
         }
         reader.local_lease_status()?;
         state.online = Some(cache);
+        drop(state);
         Ok(self)
     }
 
@@ -642,7 +686,7 @@ impl Mst2Fuse {
         };
         state.nodes.insert(
             ROOT_INODE,
-            Node::Dir(DirNode {
+            Node::directory(DirNode {
                 path: String::new(),
                 children: FixedDirectoryIndex::default(),
                 parent: ROOT_INODE,
@@ -651,13 +695,19 @@ impl Mst2Fuse {
                 membership: Some(root_membership),
             }),
         );
+        let shared_objects = scope_pages
+            .as_ref()
+            .filter(|_| reader.capabilities().features.objects)
+            .and_then(|scope| SharedObjects::join(scope, &reader));
         let view = Mst2Fuse {
+            shared_objects,
             read_profile: None,
             reader: Some(reader),
             store,
             scope_pages,
+            async_hints: false,
             local_cas: None,
-            state: StdMutex::new(state),
+            state: state.mounted(),
             metadata_limits,
             directory_loads: Arc::new(StdMutex::new(HashMap::new())),
         };
@@ -761,8 +811,17 @@ impl Mst2Fuse {
         // Fetch only this directory's radix dependencies. Hashes alone do
         // not certify namespace absence: the complete canonical partition
         // and every child's actual count are proved before publishing nodes.
+        // Best-effort subdirectory learning can stay in volatile storage
+        // when multiple lazy views share a fixed authorized root. Root
+        // discovery, ordinary single mounts and durable pins are unchanged.
+        let hints = self
+            .shared_objects
+            .as_ref()
+            .filter(|pool| self.async_hints && !path.is_empty() && Arc::strong_count(pool) > 1);
         let mut proof_pages = BTreeMap::new();
         let mut wire_page_ids = HashSet::new();
+        let mut directory_miss = None;
+        let mut shared_pages = None;
         let mut routes: VecDeque<(Vec<u8>, String)> =
             VecDeque::from([(Vec::new(), page_id.clone())]);
         let mut route_ids = HashMap::new();
@@ -793,7 +852,37 @@ impl Mst2Fuse {
             for item in items {
                 let expected = item.expected_digest.as_ref().expect("fixed page digest");
                 if let Some(cache) = &self.scope_pages {
-                    if let Some(bytes) = cache.read_page_verified_bounded(expected)? {
+                    // Preserve error semantics of actual disk reads. Both
+                    // sources must still pass full path and canonical checks.
+                    let probe = || -> std::result::Result<_, SnapshotError> {
+                        let disk = cache.read_page_verified_bounded(expected)?;
+                        if let (None, Some(pool)) = (&disk, hints) {
+                            return Ok(pool.hint(&crate::snapshot::frames::parse_digest(expected)?));
+                        }
+                        Ok(disk)
+                    };
+                    let mut cached = probe()?;
+                    if cached.is_none() && item.route.is_empty() {
+                        (directory_miss, shared_pages) =
+                            super::directory_miss::DirectoryMiss::join(
+                                cache.dir(),
+                                crate::snapshot::frames::parse_digest(expected)?,
+                            )
+                            .await;
+                        reader.ensure_lease().await?;
+                        // A writer may have finished just before registration.
+                        // Never use another workspace's decoded tree or lease.
+                        cached = probe()?;
+                    }
+                    // Shared bytes take the same digest, route, canonical
+                    // partition and fixed-root checks as network responses.
+                    if cached.is_none() {
+                        cached = shared_pages
+                            .as_ref()
+                            .and_then(|hints| hints.pages.get(expected))
+                            .cloned();
+                    }
+                    if let Some(bytes) = cached {
                         if let Some(profile) = &self.read_profile {
                             profile.add(Metric::MetadataLocalPages, 1);
                         }
@@ -875,6 +964,7 @@ impl Mst2Fuse {
             }
         }
 
+        drop(shared_pages);
         let all_entries = membership
             .verify(
                 reader,
@@ -887,39 +977,75 @@ impl Mst2Fuse {
         // hints. Move wire payloads into their actual blocking IO owner;
         // cancellation cannot release its store, fence or write admission.
         if let (Some(cache), Some(store)) = (&self.scope_pages, &self.store) {
-            let learned = proof_pages
+            let mut learned = proof_pages
                 .into_iter()
                 .filter(|(id, _)| wire_page_ids.contains(id))
                 .collect::<BTreeMap<_, _>>();
+            if let Some(pool) = hints.filter(|_| !learned.is_empty()) {
+                reader.ensure_lease().await?;
+                learned.retain(|id, bytes| !pool.remember(id, bytes));
+            }
             if !learned.is_empty() {
                 reader.ensure_lease().await?;
-                match admit_page_learning(reader, learned) {
-                    Ok(learned) => {
+                match (admit_page_learning(reader, learned), directory_miss.take()) {
+                    // Preserve root discovery and single-mount learning.
+                    // For overlapping subdirectory lookups, hand off the
+                    // already charged hints directly instead of synchronously
+                    // writing every radix page to disk.
+                    (Ok(learned), Some(miss)) if !path.is_empty() && miss.has_waiters() => {
+                        miss.share(learned.hints);
+                    }
+                    (Ok(learned), writer) => {
                         let scope = cache.dir().to_path_buf();
                         let store = store.clone();
-                        let result = super::stage::trace_blocking(
-                            "lazy_metadata_page_learning",
-                            move || {
-                                // Move the whole owner, not just its pages via
-                                // a Rust 2021 disjoint closure-field capture.
-                                let owned_pages = learned;
-                                let _cache_io =
-                                    super::cache_retention::io_guard(store.content_dir())?;
-                                let cache = ScopeCache::open(scope)?;
-                                for (id, bytes) in &owned_pages.pages {
-                                    cache.put_page(id, bytes)?;
-                                }
-                                Ok::<_, SnapshotError>(())
-                            },
-                        )
-                        .await;
-                        // Hints grant no authority or completeness. A capacity
-                        // or publication failure cannot invalidate the view.
-                        if !matches!(&result, Ok(Ok(()))) {
-                            tracing::debug!(?result, "lazy metadata page learning deferred");
+                        let publish = async move {
+                            let result = super::stage::trace_blocking(
+                                "lazy_metadata_page_learning",
+                                move || {
+                                    // Move the whole owner, not just its pages via
+                                    // a Rust 2021 disjoint closure-field capture.
+                                    // Keep a racing mount behind the *actual* writer,
+                                    // even after the requesting lookup has returned.
+                                    let _writer = writer;
+                                    let owned_pages = learned;
+                                    let _cache_io =
+                                        super::cache_retention::io_guard(store.content_dir())?;
+                                    let cache = ScopeCache::open(scope)?;
+                                    // Wide directories can have many radix pages. Keep
+                                    // the admitted payload alive, batch only references.
+                                    let mut batch =
+                                        Vec::with_capacity(owned_pages.hints.pages.len().min(64));
+                                    for (id, bytes) in &owned_pages.hints.pages {
+                                        batch.push((
+                                            crate::snapshot::frames::parse_digest(id)?,
+                                            bytes.as_slice(),
+                                        ));
+                                        if batch.len() == 64 {
+                                            cache.put_verified_pages(&batch)?;
+                                            batch.clear();
+                                        }
+                                    }
+                                    cache.put_verified_pages(&batch)?;
+                                    Ok::<_, SnapshotError>(())
+                                },
+                            )
+                            .await;
+                            // Hints grant no authority or completeness. A capacity
+                            // or publication failure cannot invalidate the view.
+                            if !matches!(&result, Ok(Ok(()))) {
+                                tracing::debug!(?result, "lazy metadata page learning deferred");
+                            }
+                        };
+                        // Never detach proof, lease checks or root discovery. Both
+                        // process-wide permits and payload credits were acquired
+                        // before scheduling, so there is no unbounded write queue.
+                        if self.async_hints && !path.is_empty() {
+                            tokio::spawn(publish);
+                        } else {
+                            publish.await;
                         }
                     }
-                    Err(error) => {
+                    (Err(error), _) => {
                         // Never queue an uncharged large payload behind busy
                         // workers. A later cold lookup may learn these hints.
                         tracing::debug!(?error, "lazy metadata page learning skipped");
@@ -928,6 +1054,7 @@ impl Mst2Fuse {
             }
         }
 
+        drop(directory_miss);
         // Local hints retain the same live fixed-view authority as wire pages.
         reader.ensure_lease().await?;
         let mut state = self.state.lock().unwrap();
@@ -945,7 +1072,13 @@ impl Mst2Fuse {
                 "lazy namespace node budget exceeded",
             ));
         }
-        Self::apply_page_entries(&mut state, inode, &path, &all_entries)?;
+        Self::apply_page_entries(
+            &mut state,
+            inode,
+            &path,
+            &all_entries,
+            hints.map(Arc::as_ref),
+        )?;
         if let Node::Dir(d) = state.nodes.get_mut(&inode).expect("inode exists") {
             d.children.seal();
             d.loaded = true;
@@ -958,6 +1091,7 @@ impl Mst2Fuse {
         parent_inode: Inode,
         parent_path: &str,
         entries: &ProvenDirectoryEntries,
+        shared: Option<&SharedObjects>,
     ) -> std::result::Result<(), crate::snapshot::SnapshotError> {
         for (index, e) in entries.entries().iter().enumerate() {
             let name = std::str::from_utf8(&e.name)
@@ -968,11 +1102,6 @@ impl Mst2Fuse {
                     )
                 })?
                 .to_string();
-            let full = if parent_path.is_empty() {
-                name.clone()
-            } else {
-                format!("{parent_path}/{name}")
-            };
             if let Some(existing) = state
                 .nodes
                 .get(&parent_inode)
@@ -988,8 +1117,12 @@ impl Mst2Fuse {
             let inode = state.next_inode + 1;
             state.next_inode = inode;
             let node = match e.kind {
-                mst2_codec::metapage::EntryKind::Directory => Node::Dir(DirNode {
-                    path: full,
+                mst2_codec::metapage::EntryKind::Directory => Node::directory(DirNode {
+                    path: if parent_path.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{parent_path}/{name}")
+                    },
                     children: FixedDirectoryIndex::default(),
                     parent: parent_inode,
                     loaded: false,
@@ -1000,7 +1133,10 @@ impl Mst2Fuse {
                     membership: Some(entries.directory(index)?),
                 }),
                 _ => {
-                    let proven = entries.file(index)?;
+                    let mut proven = entries.file(index)?;
+                    if let Some(pool) = shared {
+                        pool.share_file(&mut proven);
+                    }
                     Node::File(FileNode {
                         file: proven.shared_file(),
                         proven: Some(proven),
@@ -1063,7 +1199,7 @@ impl Mst2Fuse {
         };
         state.nodes.insert(
             ROOT_INODE,
-            Node::Dir(DirNode {
+            Node::directory(DirNode {
                 path: String::new(),
                 children: FixedDirectoryIndex::default(),
                 parent: ROOT_INODE,
@@ -1092,8 +1228,10 @@ impl Mst2Fuse {
             reader,
             store,
             scope_pages: None,
+            async_hints: false,
+            shared_objects: None,
             local_cas: None,
-            state: StdMutex::new(state),
+            state: state.mounted(),
             metadata_limits: MetadataProofLimits::default(),
             directory_loads: Arc::new(StdMutex::new(HashMap::new())),
         })
@@ -1139,7 +1277,7 @@ impl Mst2Fuse {
             };
             state.nodes.insert(
                 inode,
-                Node::Dir(DirNode {
+                Node::directory(DirNode {
                     path: path.to_string(),
                     children: FixedDirectoryIndex::default(),
                     parent,
@@ -1195,8 +1333,10 @@ impl Mst2Fuse {
             reader,
             store,
             scope_pages: None,
+            async_hints: false,
+            shared_objects: None,
             local_cas: None,
-            state: StdMutex::new(state),
+            state: state.mounted(),
             metadata_limits: MetadataProofLimits::default(),
             directory_loads: Arc::new(StdMutex::new(HashMap::new())),
         })
@@ -1763,12 +1903,23 @@ impl Mst2Fuse {
                 self.validate_proven(&proven, reader).await?;
                 let content = match local {
                     Some(content) => StoreContent::Cas(content),
-                    None => StoreContent::Wire(
-                        reader
-                            .read_proven_content(&proven, reader.capabilities().features.objects)
-                            .await
-                            .map_err(io_err)?,
-                    ),
+                    None => {
+                        let shared = self.shared_objects.as_ref().filter(|pool| {
+                            node.fs_kind == "regular" && Arc::strong_count(pool) > 1
+                        });
+                        let body = match shared {
+                            Some(pool) => pool.fetch(key, reader, &proven).await,
+                            None => {
+                                reader
+                                    .read_proven_content(
+                                        &proven,
+                                        reader.capabilities().features.objects,
+                                    )
+                                    .await
+                            }
+                        };
+                        StoreContent::Wire(body.map_err(io_err)?)
+                    }
                 };
                 (content, completion.admission)
             }
@@ -2350,7 +2501,7 @@ fn ensure_child(
             online_file: None,
         })
     } else {
-        Node::Dir(DirNode {
+        Node::directory(DirNode {
             path: full,
             children: FixedDirectoryIndex::default(),
             parent: parent_inode,
@@ -2965,6 +3116,35 @@ mod tests {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn late_directory_reader_retains_budget_until_its_last_page_owner_drops() {
+        use crate::snapshot::directory_miss::DirectoryMiss;
+        let temp = tempfile::tempdir().unwrap();
+        let budget = ContentBudget::new(Default::default());
+        let key = [9; 32];
+        let writer = DirectoryMiss::join(temp.path(), key).await.0.unwrap();
+        let hints = AdmittedPages {
+            pages: BTreeMap::from([("page".to_string(), vec![42])]),
+            _payload: budget.reserve(BudgetClass::Construction, 1).unwrap(),
+        };
+        writer.share(hints);
+        // Subscribe after publication, before the expiry task gets polled.
+        let (_, reader) = DirectoryMiss::join(temp.path(), key).await;
+        let reader = reader.unwrap();
+        assert_eq!(reader.pages["page"], [42]);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(&reader) > 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(budget.usage().construction_bytes > 0);
+        assert!(DirectoryMiss::join(temp.path(), key).await.0.is_some());
+        drop(reader);
+        assert_eq!(budget.usage().construction_bytes, 0);
+    }
 
     fn insert_page(pages: &mut BTreeMap<String, Vec<u8>>, entries: &[Entry]) -> [u8; 32] {
         let bytes = Page::build(entries).unwrap();

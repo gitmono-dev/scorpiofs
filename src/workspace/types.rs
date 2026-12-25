@@ -149,6 +149,10 @@ impl From<std::io::Error> for WorkspaceError {
 
 impl From<crate::snapshot::SnapshotError> for WorkspaceError {
     fn from(error: crate::snapshot::SnapshotError) -> Self {
-        Self::new("SNAPSHOT_ERROR", error.to_string())
+        let code = match (error.code, error.http_status) {
+            (crate::snapshot::SnapshotErrorCode::ViewNotFound, 404) => "VIEW_NOT_FOUND",
+            _ => "SNAPSHOT_ERROR",
+        };
+        Self::new(code, error.to_string())
     }
 }

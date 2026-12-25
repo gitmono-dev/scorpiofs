@@ -66,6 +66,7 @@ pub struct ContentBudgetUsage {
 }
 
 struct ProcessBudget {
+    caches: super::content_reclaim::Reclaimer,
     output: Arc<Semaphore>,
     construction: Arc<Semaphore>,
 }
@@ -73,9 +74,14 @@ struct ProcessBudget {
 fn process_budget() -> &'static ProcessBudget {
     static BUDGET: OnceLock<ProcessBudget> = OnceLock::new();
     BUDGET.get_or_init(|| ProcessBudget {
+        caches: Default::default(),
         output: Arc::new(Semaphore::new(PROCESS_OUTPUT_BYTES / CREDIT)),
         construction: Arc::new(Semaphore::new(PROCESS_CONSTRUCTION_BYTES / CREDIT)),
     })
+}
+
+pub(super) fn track_cache<T: super::content_reclaim::Discardable + 'static>(cache: &Arc<T>) {
+    process_budget().caches.track(cache)
 }
 
 pub(crate) struct ContentBudget {
@@ -177,7 +183,7 @@ impl ContentBudget {
 }
 
 pub(crate) struct Reservation {
-    _local: OwnedSemaphorePermit,
+    local: OwnedSemaphorePermit,
     _global: OwnedSemaphorePermit,
 }
 
@@ -191,12 +197,22 @@ impl Reservation {
             .clone()
             .try_acquire_many_owned(credits)
             .map_err(|_| capacity_limit())?;
-        let global = global
-            .clone()
-            .try_acquire_many_owned(credits)
+        // Output caches hold ordinary paid owners. Do not let old views
+        // turn a clean mmap page fault in a new workspace into SIGBUS.
+        // Never alter local limits, construction limits, or issued permits.
+        let reserve = || global.clone().try_acquire_many_owned(credits);
+        let global = reserve()
+            .or_else(|error| {
+                let process = process_budget();
+                if !Arc::ptr_eq(global, &process.output) {
+                    return Err(error);
+                }
+                process.caches.make_room(global, credits as usize);
+                reserve()
+            })
             .map_err(|_| capacity_limit())?;
         Ok(Self {
-            _local: local,
+            local,
             _global: global,
         })
     }
@@ -213,7 +229,7 @@ fn capacity_limit() -> SnapshotError {
 /// by the one admitted allocation; no method exposes a mutable Vec or grows it.
 pub(crate) struct AccountedBuffer {
     bytes: Vec<u8>,
-    _reservation: Reservation,
+    reservation: Reservation,
 }
 
 impl AccountedBuffer {
@@ -241,10 +257,7 @@ impl AccountedBuffer {
                 "unexpected fixed buffer capacity",
             ));
         }
-        Ok(Self {
-            bytes,
-            _reservation: reservation,
-        })
+        Ok(Self { bytes, reservation })
     }
 
     pub(crate) fn as_bytes(&self) -> &[u8] {
@@ -403,6 +416,28 @@ impl VerifiedContent {
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// All verified bodies use exact-sized output buffers with the same
+    /// owner overhead. This is a retention hint, never an admission grant.
+    /// The real copy still has to reserve both local and process capacity.
+    pub(super) fn copy_may_fit(&self, budget: &ContentBudget) -> bool {
+        budget.output.available_permits() >= self.buffer.reservation.local.num_permits()
+    }
+
+    /// Only an already verified immutable owner can create a separately
+    /// charged copy. No caller-supplied bytes or digest enter this path.
+    pub(crate) fn copy_to_budget(
+        &self,
+        budget: &ContentBudget,
+    ) -> Result<Arc<Self>, SnapshotError> {
+        let mut buffer =
+            AccountedBuffer::new(budget, BudgetClass::Output, self.len(), size_of::<Self>())?;
+        buffer.append(self.as_bytes())?;
+        Ok(Arc::new(Self {
+            buffer,
+            digest: self.digest,
+        }))
     }
 
     pub(crate) fn publish(
