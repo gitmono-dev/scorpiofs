@@ -728,6 +728,13 @@ mod tests {
 
     #[test]
     fn simultaneous_different_actors_cannot_both_claim_one_directory() {
+        // Race first use of a fresh cache directory on every iteration.
+        for _ in 0..16 {
+            assert_exclusive_scope_claim();
+        }
+    }
+
+    fn assert_exclusive_scope_claim() {
         let temp = tempfile::TempDir::new().unwrap();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
         let workers: Vec<_> = ["a", "b"]
@@ -746,15 +753,11 @@ mod tests {
             .into_iter()
             .map(|worker| worker.join().unwrap())
             .collect();
-        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
-        assert_eq!(
-            results
-                .iter()
-                .filter(|result| result
-                    .as_ref()
-                    .is_err_and(|error| error.code == SnapshotErrorCode::ScopeForbidden))
-                .count(),
-            1
-        );
+        match results.as_slice() {
+            [Ok(()), Err(error)] | [Err(error), Ok(())] => {
+                assert_eq!(error.code, SnapshotErrorCode::ScopeForbidden, "{error:?}");
+            }
+            _ => panic!("expected exactly one successful cache claim, got {results:?}"),
+        }
     }
 }
