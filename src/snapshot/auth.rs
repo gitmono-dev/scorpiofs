@@ -263,11 +263,18 @@ impl Drop for AuthorityLock {
 
 fn bind_directory(dir: &Path, binding: &CacheBinding) -> Result<(), SnapshotError> {
     let _cache_io = super::cache_retention::io_guard(dir)?;
-    let io_error =
-        |error: std::io::Error| SnapshotError::new(SnapshotErrorCode::Internal, error.to_string());
-    super::secure_fs::create_dir_all_no_symlink(dir).map_err(io_error)?;
-    let lock = super::secure_fs::open_rw_create(&dir.join(AUTHORITY_LOCK)).map_err(io_error)?;
-    lock.lock().map_err(io_error)?;
+    let io_error = |operation: &'static str| {
+        move |error: std::io::Error| {
+            SnapshotError::new(
+                SnapshotErrorCode::Internal,
+                format!("cache authority {operation}: {error}"),
+            )
+        }
+    };
+    super::secure_fs::create_dir_all_no_symlink(dir).map_err(io_error("create directory"))?;
+    let lock = super::secure_fs::open_rw_create(&dir.join(AUTHORITY_LOCK))
+        .map_err(io_error("open lock"))?;
+    lock.lock().map_err(io_error("acquire lock"))?;
     let _guard = AuthorityLock(lock);
     let path = dir.join(AUTHORITY_FILE);
     match super::secure_fs::read(&path) {
@@ -287,16 +294,16 @@ fn bind_directory(dir: &Path, binding: &CacheBinding) -> Result<(), SnapshotErro
             return Ok(());
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(io_error(error)),
+        Err(error) => return Err(io_error("read record")(error)),
     }
-    for entry in fs::read_dir(dir).map_err(io_error)? {
-        let entry = entry.map_err(io_error)?;
+    for entry in fs::read_dir(dir).map_err(io_error("list directory"))? {
+        let entry = entry.map_err(io_error("read entry"))?;
         if entry.file_name() == AUTHORITY_LOCK || entry.file_name() == AUTHORITY_TMP {
             continue;
         }
-        if entry.file_type().map_err(io_error)?.is_dir()
+        if entry.file_type().map_err(io_error("stat"))?.is_dir()
             && fs::read_dir(entry.path())
-                .map_err(io_error)?
+                .map_err(io_error("list child"))?
                 .next()
                 .is_none()
         {
@@ -315,13 +322,14 @@ fn bind_directory(dir: &Path, binding: &CacheBinding) -> Result<(), SnapshotErro
         .as_ref()
         .map(|admission| admission.temporary_path())
         .unwrap_or_else(|| dir.join(AUTHORITY_TMP));
-    let mut file = super::secure_fs::open_write_truncate(&temp).map_err(io_error)?;
-    file.write_all(&bytes).map_err(io_error)?;
-    file.sync_all().map_err(io_error)?;
-    fs::rename(&temp, &path).map_err(io_error)?;
+    let mut file =
+        super::secure_fs::open_write_truncate(&temp).map_err(io_error("open record"))?;
+    file.write_all(&bytes).map_err(io_error("write record"))?;
+    file.sync_all().map_err(io_error("sync record"))?;
+    fs::rename(&temp, &path).map_err(io_error("publish record"))?;
     File::open(dir)
         .and_then(|file| file.sync_all())
-        .map_err(io_error)?;
+        .map_err(io_error("sync directory"))?;
     Ok(())
 }
 
