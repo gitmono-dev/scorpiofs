@@ -60,20 +60,44 @@ impl io::Write for AccountedBuffer {
     }
 }
 
+// Measure escaping, separators and optional fields using the same serializer
+// as the request. The first pass owns no payload and stops at the wire limit.
+// The second pass still cannot grow beyond the paid, exact-size allocation.
+struct JsonSize {
+    remaining: usize,
+}
+
+impl io::Write for JsonSize {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes.len())
+            .ok_or_else(|| io::Error::other("request exceeds JSON byte limit"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// The actual HTTP/retry Bytes owner retains the serialization reservation.
 pub(crate) fn request_body<T: Serialize>(
     client: &Mst2Client,
     budget: &ContentBudget,
     value: &T,
 ) -> Result<Bytes, SnapshotError> {
+    let max = client.request_byte_limit().min(TREEFRAME_REQUEST_MAX_BYTES);
+    let mut count = JsonSize { remaining: max };
+    let oversized = |_| limit("TreeFrame request exceeds the fixed JSON serialization capacity");
+    serde_json::to_writer(&mut count, value).map_err(oversized)?;
     let mut buffer = AccountedBuffer::new(
         budget,
         BudgetClass::Construction,
-        client.request_byte_limit().min(TREEFRAME_REQUEST_MAX_BYTES),
+        max - count.remaining,
         size_of::<OwnedRequest>() + size_of::<Bytes>(),
     )?;
-    serde_json::to_writer(&mut buffer, value)
-        .map_err(|_| limit("TreeFrame request exceeds the fixed JSON serialization capacity"))?;
+    serde_json::to_writer(&mut buffer, value).map_err(oversized)?;
     Ok(Bytes::from_owner(OwnedRequest { buffer }))
 }
 
@@ -441,12 +465,38 @@ mod tests {
     use crate::snapshot::{content::VerifiedContent, ContentBudgetLimits};
 
     #[test]
+    fn serialized_request_tracks_escaped_length_and_the_exact_protocol_boundary() {
+        let client = Mst2Client::new("http://127.0.0.1:9");
+        let budget = budget();
+        for value in [
+            String::new(),
+            "a\"\\\n\u{0}文".repeat(80),
+            "x".repeat(TREEFRAME_REQUEST_MAX_BYTES - 2),
+        ] {
+            let expected = serde_json::to_vec(&value).unwrap();
+            let body = request_body(&client, &budget, &value).unwrap();
+            assert_eq!(body.as_ref(), expected);
+            let charged = budget.usage().construction_bytes;
+            assert!(charged >= expected.len() && charged < expected.len() + 2048);
+            drop(body);
+            assert_eq!(budget.usage().construction_bytes, 0);
+        }
+        // Exactly one byte over the limit, including JSON quotes.
+        let too_big = "x".repeat(TREEFRAME_REQUEST_MAX_BYTES - 1);
+        assert_eq!(
+            request_body(&client, &budget, &too_big).unwrap_err().code,
+            SnapshotErrorCode::LimitExceeded
+        );
+        assert_eq!(budget.usage().construction_bytes, 0);
+    }
+
+    #[test]
     fn serialized_request_bytes_retain_credits_through_last_actual_clone() {
         let budget = budget();
         let client = Mst2Client::new("http://127.0.0.1:9");
         let body = request_body(&client, &budget, &serde_json::json!({"items": ["a"]})).unwrap();
         let charged = budget.usage().construction_bytes;
-        assert!(charged >= TREEFRAME_REQUEST_MAX_BYTES);
+        assert_eq!(charged, 1024);
         let clone = body.clone();
         drop(body);
         assert_eq!(budget.usage().construction_bytes, charged);

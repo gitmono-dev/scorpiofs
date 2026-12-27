@@ -1,7 +1,11 @@
 //! Fixed-view, domain-local small-file owners for real v3 workspace stores.
 //! The cache shares content bytes, never membership evidence or inode identity.
 
+mod wire;
+
 use std::{mem::size_of, sync::Arc};
+
+pub(crate) use wire::{fetch_wire, WireGate};
 
 use super::{
     cas_content::VerifiedCasContent,
