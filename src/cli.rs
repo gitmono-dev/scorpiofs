@@ -15,6 +15,8 @@ use crate::{
     workspace::{WorkspaceConfig, WorkspaceService},
 };
 
+#[cfg(target_os = "linux")]
+pub mod nydus;
 mod observation_sink;
 pub use observation_sink::ObservationFileOptions;
 use observation_sink::ObservationSink;
@@ -46,6 +48,16 @@ pub fn init(
     Ok(())
 }
 
+/// Apply the same credential policy to the daemon and both checkout commands.
+fn configured_mst2_client() -> Mst2Client {
+    let token = config::mst2_auth_token();
+    Mst2Client::with_token(
+        config::mst2_base_url(),
+        (!token.is_empty()).then(|| token.to_owned()),
+    )
+    .with_require_auth(config::mst2_require_auth())
+}
+
 /// Run the workspace control daemon until a shutdown signal. Filesystems are
 /// mounted by explicit requests, after selecting their fixed lower view.
 /// Assumes [`init`] has already loaded configuration.
@@ -67,9 +79,17 @@ pub async fn serve_with_diagnostics(
     observation: Option<ObservationFileOptions>,
     read_profile: bool,
 ) -> i32 {
-    let token = config::mst2_auth_token();
-    let require_auth = config::mst2_require_auth();
-    if require_auth && token.trim().is_empty() {
+    serve_with_options(http_addr, observation, read_profile, false).await
+}
+
+/// Opt into background hint publication independently of diagnostics.
+pub async fn serve_with_options(
+    http_addr: SocketAddr,
+    observation: Option<ObservationFileOptions>,
+    read_profile: bool,
+    async_hints: bool,
+) -> i32 {
+    if config::mst2_require_auth() && config::mst2_auth_token().trim().is_empty() {
         tracing::error!(
             "mst2_require_auth is true but mst2_auth_token is empty; set mst2_auth_token or SCORPIO_MST2_AUTH_TOKEN"
         );
@@ -99,20 +119,12 @@ pub async fn serve_with_diagnostics(
     };
 
     let paths = config::runtime_paths();
-    let client = Mst2Client::with_token(
-        config::mst2_base_url(),
-        (!token.is_empty()).then(|| token.to_owned()),
-    )
-    .with_require_auth(require_auth);
+    let client = configured_mst2_client();
     let mut workspace_config =
         WorkspaceConfig::new(paths.workspace_root.into(), paths.cache_root.into());
     workspace_config.read_profile = read_profile;
-    let initialized = match &observer {
-        Some(observer) => {
-            WorkspaceService::new_with_observer(client, workspace_config, observer.clone())
-        }
-        None => WorkspaceService::new(client, workspace_config),
-    };
+    let initialized =
+        WorkspaceService::new_with_options(client, workspace_config, observer.clone(), async_hints);
     let service = match initialized {
         Ok(service) => service,
         Err(error) => {

@@ -40,6 +40,9 @@ enum Commands {
         /// Aggregate actual mount/CAS work as numeric checkpoints; no paths or bodies.
         #[arg(long)]
         workspace_read_profile: bool,
+        /// Learn verified subdirectory hints in the background or in memory for live peers (best effort).
+        #[arg(long)]
+        workspace_async_hints: bool,
         /// Write bounded workspace binding evidence to a new absolute JSONL file.
         #[arg(long, requires = "workspace_observation_run_id")]
         workspace_observation_jsonl: Option<PathBuf>,
@@ -54,6 +57,37 @@ enum Commands {
         endpoint: String,
         #[command(subcommand)]
         action: WorkspaceAction,
+    },
+    /// Export a private, non-revocable copy as a kernel-readable Nydus EROFS image.
+    #[cfg(target_os = "linux")]
+    Image {
+        /// Canonical monorepo scope. Every call authorizes online, even when reusing.
+        scope: String,
+        /// Fixed namespace view ID. Omit to resolve latest once.
+        #[arg(long)]
+        view_id: Option<String>,
+        /// Existing absolute directory owned by this user with mode 0700.
+        #[arg(long)]
+        cache_dir: PathBuf,
+        /// Absolute path to a trusted Nydus v3 executable.
+        #[arg(long)]
+        nydus: PathBuf,
+    },
+    /// Export changes between two authorized MST/2 views, leaving the old checkout intact.
+    #[cfg(target_os = "linux")]
+    Delta {
+        /// Same canonical scope used for the base image.
+        scope: String,
+        #[arg(long)]
+        from_view: String,
+        /// Exact snapshot currently mounted by the caller.
+        #[arg(long)]
+        base_snapshot: String,
+        #[arg(long)]
+        view_id: String,
+        /// New directory beneath an absolute, owner-only parent.
+        #[arg(long)]
+        output: PathBuf,
     },
     /// Inspect or validate configuration.
     Config {
@@ -216,13 +250,20 @@ async fn main() {
     let code = match cli.command {
         Commands::Serve {
             workspace_read_profile,
+            workspace_async_hints,
             workspace_observation_jsonl,
             workspace_observation_run_id,
         } => {
             let observation = workspace_observation_jsonl
                 .zip(workspace_observation_run_id)
                 .map(|(path, run_id)| cli::ObservationFileOptions { path, run_id });
-            cli::serve_with_diagnostics(cli.http_addr, observation, workspace_read_profile).await
+            cli::serve_with_options(
+                cli.http_addr,
+                observation,
+                workspace_read_profile,
+                workspace_async_hints,
+            )
+            .await
         }
         Commands::Workspace { .. } => unreachable!("workspace handled before config init"),
         Commands::Config {
@@ -231,6 +272,21 @@ async fn main() {
         Commands::Config { .. } => {
             unreachable!("config init/validate/installer-paths handled before config init")
         }
+        #[cfg(target_os = "linux")]
+        Commands::Image {
+            scope,
+            view_id,
+            cache_dir,
+            nydus,
+        } => cli::nydus::run(scope, view_id, cache_dir, nydus).await,
+        #[cfg(target_os = "linux")]
+        Commands::Delta {
+            scope,
+            from_view,
+            base_snapshot,
+            view_id,
+            output,
+        } => cli::nydus::delta::run(scope, from_view, base_snapshot, view_id, output).await,
         Commands::Doctor => doctor::run().await,
         Commands::Completions { .. } => unreachable!("handled before config init"),
     };
@@ -259,10 +315,12 @@ mod tests {
             match parsed.command {
                 Commands::Serve {
                     workspace_read_profile,
+                    workspace_async_hints,
                     workspace_observation_jsonl,
                     workspace_observation_run_id,
                 } => {
                     assert_eq!(workspace_read_profile, expected);
+                    assert!(!workspace_async_hints);
                     assert!(workspace_observation_jsonl.is_none());
                     assert!(workspace_observation_run_id.is_none());
                 }
@@ -270,5 +328,16 @@ mod tests {
             }
         }
         assert!(Cli::try_parse_from(["scorpio", "doctor", "--workspace-read-profile"]).is_err());
+        assert!(matches!(
+            Cli::try_parse_from(["scorpio", "serve", "--workspace-async-hints"])
+                .unwrap()
+                .command,
+            Commands::Serve {
+                workspace_async_hints: true,
+                workspace_read_profile: false,
+                ..
+            }
+        ));
+        assert!(Cli::try_parse_from(["scorpio", "doctor", "--workspace-async-hints"]).is_err());
     }
 }

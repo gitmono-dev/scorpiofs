@@ -104,7 +104,13 @@ fn root(files: &[(&str, &[u8])]) -> (AuthorizedSnapshotContext, ValidatedSnapsho
             )
         })
         .collect();
-    let page = Page::build(&entries).unwrap();
+    fixture_pages(Page::build(&entries).unwrap(), vec![])
+}
+
+fn fixture_pages(
+    page: Vec<u8>,
+    children: Vec<Vec<u8>>,
+) -> (AuthorizedSnapshotContext, ValidatedSnapshotClosure) {
     let descriptor = ServingDescriptor {
         instance_uuid: *uuid::Uuid::from_u128(1).as_bytes(),
         namespace_view_id: [7; 32],
@@ -115,7 +121,10 @@ fn root(files: &[(&str, &[u8])]) -> (AuthorizedSnapshotContext, ValidatedSnapsho
     .unwrap();
     let closure = ValidatedSnapshotClosure::from_canonical_pages(
         &descriptor,
-        BTreeMap::from([(format!("sha256:{}", hex::encode(page_id(&page))), page)]),
+        std::iter::once(page)
+            .chain(children)
+            .map(|bytes| (format!("sha256:{}", hex::encode(page_id(&bytes))), bytes))
+            .collect(),
     )
     .unwrap();
     let context = AuthorizedSnapshotContext::new(
@@ -558,6 +567,136 @@ fn existing_policy_reuse_keeps_strict_validation_while_a_managed_writer_is_held(
     drop(admission);
 }
 
+fn batch_pages() -> Vec<([u8; 32], Vec<u8>)> {
+    ["a", "b", "c"]
+        .into_iter()
+        .map(|name| {
+            let (_, snapshot) = root(&[(name, name.as_bytes())]);
+            let page = snapshot.pages().values().next().unwrap().clone();
+            (page_id(&page), page)
+        })
+        .collect()
+}
+
+#[test]
+fn concurrent_hint_writers_queue_locally_but_external_admission_stays_fail_fast() {
+    let temp = canonical_retention_tempdir();
+    let (context, _) = root(&[]);
+    let owner = managed(&temp, &context, 94);
+    let directory = scope(&owner);
+    let cache = ScopeCache::open(directory.clone()).unwrap();
+    let pages = batch_pages();
+    let barrier = Barrier::new(8);
+    std::thread::scope(|workers| {
+        for _ in 0..8 {
+            workers.spawn(|| {
+                barrier.wait();
+                cache.put_verified_pages(&pages).unwrap();
+            });
+        }
+    });
+    let _external = lock(&directory, ADMISSION_LOCK, false).unwrap();
+    assert_eq!(
+        cache.put_verified_pages(&pages).unwrap_err().code,
+        SnapshotErrorCode::SnapshotNotReady
+    );
+    assert_eq!(fs::read_dir(directory.join(INTENTS)).unwrap().count(), 0);
+    assert_eq!(
+        fs::read_dir(directory.join("pages")).unwrap().count(),
+        pages.len()
+    );
+}
+
+#[test]
+fn page_batch_reserves_every_entry_and_byte_before_publication() {
+    let temp = canonical_retention_tempdir();
+    let (context, _) = root(&[]);
+    let owner = managed(&temp, &context, 92);
+    let directory = scope(&owner);
+    let cache = ScopeCache::open(directory.clone()).unwrap();
+    let pages = batch_pages();
+    let ledger = directory.join(LEDGER);
+    let initial: Charges = read_record(&ledger, CONTROL_BYTES as usize).unwrap();
+    let bytes = pages
+        .iter()
+        .map(|(_, bytes)| bytes.len() as u64)
+        .sum::<u64>();
+    let peak = bytes + CONTROL_BYTES + 5 * ENTRY_CHARGE;
+    for exhausted in [
+        Charges {
+            revision: 1,
+            bytes: limits().max_bytes - limits().proof_headroom_bytes - peak + 1,
+            entries: initial.entries,
+        },
+        Charges {
+            revision: 1,
+            bytes: initial.bytes,
+            entries: entry_capacity(limits(), false, false) - 4,
+        },
+    ] {
+        raw_atomic(&directory, LEDGER, &exhausted).unwrap();
+        let before = fs::read(&ledger).unwrap();
+        assert_eq!(
+            cache.put_verified_pages(&pages).unwrap_err().code,
+            SnapshotErrorCode::LimitExceeded
+        );
+        assert_eq!(fs::read(&ledger).unwrap(), before);
+        assert_eq!(fs::read_dir(directory.join("pages")).unwrap().count(), 0);
+    }
+    raw_atomic(&directory, LEDGER, &initial).unwrap();
+    cache.put_verified_pages(&pages).unwrap();
+    let final_charge: Charges = read_record(&ledger, CONTROL_BYTES as usize).unwrap();
+    assert_eq!(final_charge.entries, initial.entries + 5);
+    assert_eq!(final_charge.bytes, initial.bytes + peak);
+    for (id, bytes) in pages {
+        assert_eq!(
+            cache
+                .read_page_verified(&format!("sha256:{}", hex::encode(id)))
+                .unwrap(),
+            Some(bytes)
+        );
+    }
+}
+
+#[tokio::test]
+async fn page_batch_in_flight_holds_fence_and_failed_rename_keeps_other_writer() {
+    let temp = canonical_retention_tempdir();
+    let (context, _) = root(&[]);
+    let owner = managed(&temp, &context, 93);
+    let directory = scope(&owner);
+    let cache = ScopeCache::open(directory.clone()).unwrap();
+    let pages = batch_pages();
+    let path = |index: usize| directory.join("pages").join(hex::encode(pages[index].0));
+    let mut hook = super::super::incremental::page_write_hooks::install(&path(1), true);
+    let writer = ScopeCache::open(directory.clone()).unwrap();
+    let copy = pages.clone();
+    let job = tokio::task::spawn_blocking(move || writer.put_verified_pages(&copy));
+    tokio::time::timeout(Duration::from_secs(10), hook.entered())
+        .await
+        .unwrap();
+    assert_eq!(fs::read(path(0)).unwrap(), pages[0].1);
+    assert!(!path(1).exists() && !path(2).exists());
+    assert_eq!(
+        collect_scope(&directory).unwrap_err().code,
+        SnapshotErrorCode::SnapshotNotReady
+    );
+    assert_eq!(fs::read_dir(directory.join(INTENTS)).unwrap().count(), 1);
+    cache.put_verified_pages(&pages[1..]).unwrap();
+    hook.release();
+    assert_eq!(
+        job.await.unwrap().unwrap_err().code,
+        SnapshotErrorCode::Internal
+    );
+    assert_eq!(fs::read_dir(directory.join(INTENTS)).unwrap().count(), 0);
+    assert_eq!(
+        fs::read_dir(directory.join("pages")).unwrap().count(),
+        pages.len()
+    );
+    for (i, (_, bytes)) in pages.iter().enumerate() {
+        assert_eq!(&fs::read(path(i)).unwrap(), bytes);
+    }
+}
+
 #[test]
 fn released_live_use_survives_and_retired_old_unique_objects_are_actually_collected() {
     let temp = canonical_retention_tempdir();
@@ -937,10 +1076,348 @@ async fn upfront_capacity_rejection_preserves_complete_and_retention_never_skips
     let path = store.content_dir().join(hex::encode(
         parse_digest(&durable::digest_of(b"live")).unwrap(),
     ));
+    // The managed writer seals new CAS files. Simulate an external replacement.
+    fs::remove_file(&path).unwrap();
     fs::write(path, b"evil").unwrap();
     assert!(store.cache_retention_known().unwrap());
     assert!(
         store.manifest().is_err(),
         "known root never grants body completeness"
     );
+}
+
+fn nested_root() -> (AuthorizedSnapshotContext, ValidatedSnapshotClosure) {
+    let child = Page::build(&[Entry::file(
+        EntryKind::Regular,
+        b"file",
+        4,
+        parse_digest(&durable::digest_of(b"live")).unwrap(),
+    )])
+    .unwrap();
+    let page = Page::build(&[Entry::dir(b"dir", page_id(&child))]).unwrap();
+    fixture_pages(page, vec![child])
+}
+
+async fn hydrate_nested(store: &DurableStore, closure: &ValidatedSnapshotClosure) {
+    let view = ViewMeta {
+        snapshot_id: closure.snapshot_id().into(),
+        namespace_view_id: closure.descriptor().namespace_view_id.clone(),
+        scope: "/code".into(),
+        lease_id: "lease-fixture".into(),
+    };
+    store
+        .hydrate_snapshot_with(&view, closure, |_| std::future::ready(Ok(b"live".to_vec())))
+        .await
+        .unwrap();
+    assert!(store.is_snapshot_complete().unwrap());
+}
+
+#[tokio::test]
+async fn owner_pack_is_private_reopens_and_survives_sibling_retirement() {
+    let temp = canonical_retention_tempdir();
+    let (context, closure) = nested_root();
+    let a = managed(&temp, &context, 201);
+    let b = managed(&temp, &context, 202);
+    for owner in [&a, &b] {
+        hydrate_nested(owner, &closure).await;
+        let retention = owner.root().join(RETENTION_DIR);
+        assert!(retention.join(PACK_FILE).is_file());
+        assert!(!retention.join("pages").exists());
+        assert!(!owner.root().join("metadata").exists());
+        let charges = fs::read(scope(owner).join(LEDGER)).unwrap();
+        owner.retain_snapshot_root(&closure).unwrap();
+        assert_eq!(fs::read(scope(owner).join(LEDGER)).unwrap(), charges);
+    }
+    drop(a);
+    let a = managed(&temp, &context, 201);
+    assert_eq!(a.snapshot_manifest().unwrap().pages(), closure.pages());
+    let path = a.root().join(RETENTION_DIR).join(PACK_FILE);
+    let other = b.root().join(RETENTION_DIR).join(PACK_FILE);
+    let mut bytes = fs::read(&path).unwrap();
+    assert_eq!(fs::read(&other).unwrap(), bytes);
+    bytes[0] ^= 1;
+    fs::write(&path, bytes).unwrap();
+    let stale = blob(&a, b"stale");
+    assert!(collect_scope(&scope(&a)).is_err());
+    assert!(stale.exists());
+    assert!(!a.is_snapshot_complete().unwrap());
+    assert!(b.is_snapshot_complete().unwrap());
+    hydrate_nested(&a, &closure).await;
+    assert_eq!(fs::read(&path).unwrap(), fs::read(&other).unwrap());
+    a.release_local_pin().unwrap();
+    a.retire_cache_use().unwrap();
+    collect_scope(&scope(&b)).unwrap();
+    assert!(!path.exists() && !stale.exists());
+    assert!(other.exists() && b.is_snapshot_complete().unwrap());
+}
+
+#[tokio::test]
+async fn owner_pack_rejects_truncation_trailing_bytes_and_missing_file_without_fallback() {
+    let temp = canonical_retention_tempdir();
+    let (context, closure) = nested_root();
+    let store = managed(&temp, &context, 203);
+    hydrate_nested(&store, &closure).await;
+    let retention = store.root().join(RETENTION_DIR);
+    let pack = retention.join(PACK_FILE);
+    let bytes = fs::read(&pack).unwrap();
+    // A rehydrated legacy owner can have perfectly valid old loose pages.
+    for dir in [store.root().join("metadata"), retention.join("pages")] {
+        for (id, page) in closure.pages() {
+            durable::write_atomic(&dir, &hex::encode(parse_digest(id).unwrap()), page).unwrap();
+        }
+    }
+    for damaged in [
+        Some(&bytes[..bytes.len() - 1]),
+        Some([bytes.as_slice(), b"x"].concat().as_slice()),
+        None,
+    ] {
+        if let Some(damaged) = damaged {
+            fs::write(&pack, damaged).unwrap();
+        } else {
+            fs::remove_file(&pack).unwrap();
+        }
+        assert!(collect_scope(&scope(&store)).is_err());
+        assert!(!store.is_snapshot_complete().unwrap());
+        hydrate_nested(&store, &closure).await;
+        assert_eq!(fs::read(&pack).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn owner_pack_sync_failure_cannot_promote_an_incomplete_root() {
+    let temp = canonical_retention_tempdir();
+    let (context, closure) = nested_root();
+    let store = managed(&temp, &context, 204);
+    let directory = store.root().join(RETENTION_DIR);
+    let fault =
+        durable::durability_tests::FaultGuard::install(&directory, "object-file-sync", false);
+    assert!(store.retain_snapshot_root(&closure).is_err());
+    drop(fault);
+    assert!(!directory.join(PACK_FILE).exists());
+    assert!(!store.cache_retention_known().unwrap());
+    assert!(!store.is_snapshot_complete().unwrap());
+    assert!(collect_scope(&scope(&store)).is_err());
+    store.retain_snapshot_root(&closure).unwrap();
+    assert!(store.cache_retention_known().unwrap());
+    assert!(!store.is_snapshot_complete().unwrap());
+    collect_scope(&scope(&store)).unwrap();
+}
+
+#[tokio::test]
+async fn owner_pack_respects_delete_limit_and_legacy_loose_records() {
+    assert_eq!(
+        PageLayout::for_owner(2, MAX_PACK_BYTES + 1, u64::MAX),
+        PageLayout::Loose
+    );
+    let temp = canonical_retention_tempdir();
+    let (context, closure) = nested_root();
+    let scope = context.scope_cache_dir(temp.path());
+    context.bind_scope_cache(&scope).unwrap();
+    let mut small = limits();
+    small.max_delete_bytes = closure.pages().values().map(Vec::len).max().unwrap() as u64;
+    configure_scope(&scope, small).unwrap();
+    let open = || {
+        DurableStore::open_workspace_context(
+            temp.path(),
+            &uuid::Uuid::from_u128(205).to_string(),
+            &context,
+        )
+        .unwrap()
+    };
+    let store = open();
+    hydrate_nested(&store, &closure).await;
+    for name in [USE_RECORD, "metadata.json"] {
+        let record = fs::read_to_string(store.root().join(name)).unwrap();
+        assert!(!record.contains("page_layout"));
+    }
+    assert!(!store.root().join(RETENTION_DIR).join(PACK_FILE).exists());
+    drop(store);
+    let reopened = open();
+    assert_eq!(
+        reopened.snapshot_manifest().unwrap().pages(),
+        closure.pages()
+    );
+    collect_scope(&scope).unwrap();
+}
+
+#[tokio::test]
+async fn owner_pack_must_still_match_when_content_finishes() {
+    let temp = canonical_retention_tempdir();
+    let (context, closure) = nested_root();
+    let store = managed(&temp, &context, 206);
+    let pack = store.root().join(RETENTION_DIR).join(PACK_FILE);
+    let view = ViewMeta {
+        snapshot_id: closure.snapshot_id().into(),
+        namespace_view_id: closure.descriptor().namespace_view_id.clone(),
+        scope: "/code".into(),
+        lease_id: "lease-fixture".into(),
+    };
+    let failure = store
+        .hydrate_snapshot_with(&view, &closure, |_| {
+            assert!(pack.is_file());
+            fs::write(&pack, b"changed during content fetch").unwrap();
+            std::future::ready(Ok(b"live".to_vec()))
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(failure.code, SnapshotErrorCode::IntegrityError);
+    assert!(!store.root().join("DURABLE_COMPLETE").exists());
+    hydrate_nested(&store, &closure).await;
+
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&pack)
+        .unwrap()
+        .set_len(MAX_PACK_BYTES as u64 + 1)
+        .unwrap();
+    assert!(!store.is_snapshot_complete().unwrap());
+    hydrate_nested(&store, &closure).await;
+}
+
+#[test]
+fn serial_blob_reservation_reuses_only_its_exact_scratch_and_pays_per_object() {
+    let temp = canonical_retention_tempdir();
+    let (context, closure) = root(&[("a", b"hello"), ("b", b"tiny")]);
+    let store = managed(&temp, &context, 771);
+    store.retain_snapshot_root(&closure).unwrap();
+    let _tx = store.transaction().unwrap();
+    let budget = HydrationBudget::reserve(&store, closure.files(), Some(&closure))
+        .unwrap()
+        .unwrap();
+    let dir = store.content_dir();
+    let first = "a".repeat(64);
+    let next = "b".repeat(64);
+    let mut admission = WriteAdmission::begin_with_budget(dir, &first, 5, Some(budget.clone()))
+        .unwrap()
+        .unwrap();
+    let path = admission.temporary_path();
+    let remaining = *budget.remaining.lock().unwrap();
+    assert!(!admission
+        .reserve_next_blob(dir, &next, 6, Some(&budget))
+        .unwrap());
+    assert!(!admission.reserve_next_blob(dir, &next, 4, None).unwrap());
+    assert!(admission
+        .reserve_next_blob(store.root(), &next, 4, Some(&budget))
+        .is_err());
+    assert!(admission
+        .reserve_next_blob(dir, "../wrong", 4, Some(&budget))
+        .is_err());
+    assert_eq!(*budget.remaining.lock().unwrap(), remaining);
+    assert!(admission
+        .reserve_next_blob(dir, &next, 4, Some(&budget))
+        .unwrap());
+    assert_eq!(admission.temporary_path(), path);
+    assert_eq!(
+        *budget.remaining.lock().unwrap(),
+        remaining - writer_charge(3, 4).unwrap()
+    );
+    // A failed repair reservation must not admit another file or drop the
+    // declaration covering an interrupted previous temporary.
+    *budget.remaining.lock().unwrap() = 0;
+    let ledger = scope(&store).join(LEDGER);
+    let mut charges: Charges = read_record(&ledger, CONTROL_BYTES as usize).unwrap();
+    charges.bytes = limits().max_bytes;
+    raw_atomic(&scope(&store), LEDGER, &charges).unwrap();
+    assert_eq!(
+        admission
+            .reserve_next_blob(dir, &next, 3, Some(&budget))
+            .unwrap_err()
+            .code,
+        SnapshotErrorCode::LimitExceeded
+    );
+    let intent = scope(&store)
+        .join(INTENTS)
+        .join(admission.intent_name.as_ref().unwrap());
+    assert!(intent.is_file());
+    drop(admission);
+    assert!(!intent.exists());
+}
+
+thread_local! {
+    static BLOB_INTENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn record_blob_intent(directory: &Path) {
+    if directory.file_name().is_some_and(|name| name == "blobs") {
+        BLOB_INTENTS.with(|n| n.set(n.get() + 1));
+    }
+}
+
+#[tokio::test]
+async fn managed_batches_reuse_one_intent_without_reusing_an_inode_or_a_proof() {
+    use std::collections::HashMap;
+
+    use futures::future::BoxFuture;
+
+    type BatchResult = Result<HashMap<String, Arc<Vec<u8>>>, SnapshotError>;
+    let temp = canonical_retention_tempdir();
+    let files: &[(&str, &[u8])] = &[
+        ("a", b"zero"),
+        ("b", b"the largest blob"),
+        ("c", b"x"),
+        ("copy", b"zero"),
+        ("d", b"small"),
+    ];
+    let (context, closure) = root(files);
+    let store = managed(&temp, &context, 772);
+    store.retain_snapshot_root(&closure).unwrap();
+    let view = ViewMeta {
+        snapshot_id: closure.snapshot_id().into(),
+        namespace_view_id: closure.descriptor().namespace_view_id.clone(),
+        scope: "/code".into(),
+        lease_id: "lease-fixture".into(),
+    };
+    let bodies: HashMap<_, _> = files
+        .iter()
+        .map(|(_, b)| (durable::digest_of(b), Arc::new(b.to_vec())))
+        .collect();
+    let fetch = |corrupt: bool| {
+        let mut bodies = bodies.clone();
+        if corrupt {
+            bodies.insert(durable::digest_of(b"x"), Arc::new(b"y".to_vec()));
+        }
+        move |_: Vec<crate::snapshot::SnapshotFile>| -> BoxFuture<'static, BatchResult> {
+            let result = bodies.clone();
+            Box::pin(async move { Ok(result) })
+        }
+    };
+    let large = |_| -> BoxFuture<'static, Result<Arc<Vec<u8>>, SnapshotError>> {
+        panic!("large lane unexpected")
+    };
+    let before = BLOB_INTENTS.with(|n| n.get());
+    let err = store
+        .hydrate_batches_with_body(&view, closure.files(), 1, 1, fetch(true), large)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, SnapshotErrorCode::DigestMismatch);
+    assert!(!store.is_complete().unwrap());
+    assert_eq!(BLOB_INTENTS.with(|n| n.get()), before + 1);
+    assert_eq!(
+        fs::read_dir(scope(&store).join(INTENTS)).unwrap().count(),
+        0
+    );
+    assert!(fs::read_dir(store.content_dir())
+        .unwrap()
+        .all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".tmp.")));
+    store
+        .hydrate_batches_with_body(&view, closure.files(), 1, 1, fetch(false), large)
+        .await
+        .unwrap();
+    assert!(store.is_complete().unwrap());
+    for (key, body) in &bodies {
+        let name = hex::encode(parse_digest(key).unwrap());
+        assert_eq!(fs::read(store.content_dir().join(name)).unwrap(), **body);
+    }
+    let after_repair = BLOB_INTENTS.with(|n| n.get());
+    assert_eq!(after_repair, before + 2);
+    let resumed = store
+        .hydrate_batches_with_body(&view, closure.files(), 1, 1, fetch(false), large)
+        .await
+        .unwrap();
+    assert_eq!(resumed.fetched, 0);
+    assert_eq!(BLOB_INTENTS.with(|n| n.get()), after_repair);
 }

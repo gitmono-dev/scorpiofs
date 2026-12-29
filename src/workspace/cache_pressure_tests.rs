@@ -72,6 +72,56 @@ fn managed_store(temp: &tempfile::TempDir, id: &str, reader: &SnapshotReader) ->
     )
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn late_http_batch_reuses_a_sibling_publication_across_fixed_snapshots() {
+    use std::os::unix::fs::MetadataExt;
+
+    let server = VersionServer::new(vec![tiny_version(0), tiny_version(1)]).await;
+    let temp = canonical_pressure_tempdir();
+    let slow_reader = server.reader(0).await;
+    let fast_reader = server.reader(1).await;
+    let slow = managed_store(&temp, "11111111-2222-4333-8444-555555555711", &slow_reader);
+    let fast = managed_store(&temp, "11111111-2222-4333-8444-555555555712", &fast_reader);
+    assert_eq!(slow.content_dir(), fast.content_dir());
+    assert_ne!(slow.root(), fast.root());
+
+    let delayed = &server.fixture.versions[0];
+    delayed.hold_objects.store(true, Ordering::SeqCst);
+    let shared = &delayed.bodies["/needed"];
+    let path = cas_path(&slow, shared);
+    let (report, winner) = tokio::join!(bounded_hydrate(&slow, &slow_reader), async {
+        wait_for_content(|| delayed.object_active.load(Ordering::SeqCst) == 1).await;
+        assert!(!path.exists());
+        assert_eq!(bounded_hydrate(&fast, &fast_reader).await.fetched, 2);
+        let winner = fs::File::open(&path).unwrap();
+        assert_eq!(winner.metadata().unwrap().mode() & 0o222, 0);
+        delayed.hold_objects.store(false, Ordering::SeqCst);
+        delayed.objects_release.notify_waiters();
+        winner
+    });
+
+    // Both downloads started cold. The second publisher may save a write,
+    // but the network accounting must still report both fetched objects.
+    assert_eq!(report.fetched, 2);
+    assert_eq!(
+        fs::metadata(&path).unwrap().ino(),
+        winner.metadata().unwrap().ino()
+    );
+    assert_eq!(fs::metadata(&path).unwrap().nlink(), 1);
+    assert_full_snapshot(&slow, &slow_reader, delayed);
+    assert_full_snapshot(&fast, &fast_reader, &server.fixture.versions[1]);
+    assert_eq!(bounded_hydrate(&slow, &slow_reader).await.fetched, 0);
+    assert_eq!(delayed.object_calls.load(Ordering::SeqCst), 1);
+    assert!(fs::read_dir(slow.content_dir()).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".tmp.")
+    }));
+}
+
 #[tokio::test]
 async fn metadata_only_promotion_preserves_live_lazy_reads_and_collects_retired_version() {
     let server = VersionServer::new(vec![tiny_version(0), tiny_version(1)]).await;

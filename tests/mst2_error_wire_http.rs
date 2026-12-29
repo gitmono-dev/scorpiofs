@@ -254,6 +254,7 @@ fn explicit_canonical_parser_retains_all_spec_error_types() {
     use scorpiofs::snapshot::error_wire::{CanonicalSnapshotError, CanonicalSnapshotErrorCode::*};
     for (code, status, expected) in [
         ("PATH_NOT_FOUND", 404, PathNotFound),
+        ("VIEW_NOT_FOUND", 404, ViewNotFound),
         ("NOT_DIRECTORY", 409, NotDirectory),
         ("NOT_FILE", 409, NotFile),
         ("SYMLINK_TRAVERSAL", 409, SymlinkTraversal),
@@ -297,6 +298,11 @@ fn explicit_canonical_parser_retains_all_spec_error_types() {
         )
         .is_err());
     }
+    let mut retry = envelope("VIEW_NOT_FOUND");
+    retry["error"]["retryable"] = json!(true);
+    assert!(
+        CanonicalSnapshotError::parse_response(&serde_json::to_vec(&retry).unwrap(), 404).is_err()
+    );
     // Deployed aliases stay available through old APIs, but are not SPEC codes.
     assert!(CanonicalSnapshotError::parse_response(
         &serde_json::to_vec(&envelope("CONFLICT")).unwrap(),

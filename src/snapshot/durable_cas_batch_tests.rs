@@ -71,6 +71,125 @@ async fn hydrate(
         .await
 }
 
+#[test]
+fn racing_synced_temporaries_keep_one_inode_and_repair_only_invalid_bytes() {
+    use std::{os::unix::fs::MetadataExt, sync::Barrier, thread};
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = DurableStore::open(temp.path()).unwrap();
+    let (_, files, bodies) = fixture();
+    let object = &files[0];
+    let bytes = &bodies[&object.content_digest];
+    let path = store.blob_path(&object.content_digest).unwrap();
+    for corrupt in [false, true] {
+        if corrupt {
+            fs::remove_file(&path).unwrap();
+            fs::write(&path, vec![0xff; bytes.len()]).unwrap();
+        }
+        let start = Barrier::new(8);
+        let winners = thread::scope(|scope| {
+            let jobs: Vec<_> = (0..8)
+                .map(|id| {
+                    let (store, start, path) = (&store, &start, &path);
+                    scope.spawn(move || {
+                        let tmp = PendingBlob(store.content_dir().join(format!(".tmp.{id}")));
+                        let mut writer = secure_fs::open_create_new(&tmp.0).unwrap();
+                        writer.write_all(bytes).unwrap();
+                        sync_blob(store.content_dir(), &writer, true).unwrap();
+                        let candidate = writer.metadata().unwrap().ino();
+                        drop(writer);
+                        start.wait();
+                        publish_blob(store, object, &tmp).unwrap();
+                        let installed = fs::metadata(path).unwrap().ino();
+                        (candidate, installed)
+                    })
+                })
+                .collect();
+            jobs.into_iter()
+                .map(|job| job.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let installed = fs::metadata(&path).unwrap();
+        assert_eq!(
+            winners
+                .iter()
+                .filter(|(id, _)| *id == installed.ino())
+                .count(),
+            1
+        );
+        assert!(winners
+            .iter()
+            .all(|(_, observed)| *observed == installed.ino()));
+        assert_eq!(installed.nlink(), 1);
+        assert_eq!(installed.mode() & 0o222, 0);
+        assert_eq!(fs::read_dir(store.content_dir()).unwrap().count(), 1);
+        assert_eq!(
+            store
+                .read_blob(&object.content_digest, object.size)
+                .unwrap(),
+            **bytes
+        );
+    }
+}
+
+#[tokio::test]
+async fn late_verified_batch_skips_duplicate_temp_sync() {
+    let temp = tempfile::tempdir().unwrap();
+    let first = DurableStore::open(temp.path().join("first")).unwrap();
+    let second =
+        DurableStore::open_with_content(temp.path().join("second"), first.content_dir()).unwrap();
+    let (view, mut files, raw) = fixture();
+    files.truncate(1);
+    let start = Arc::new(tokio::sync::Barrier::new(2));
+    let counter = SyncCounter::install(temp.path());
+    let fetch = move |_: Vec<SnapshotFile>| {
+        let (start, raw) = (Arc::clone(&start), Arc::clone(&raw));
+        async move {
+            start.wait().await;
+            Ok(raw.as_ref().clone())
+        }
+        .boxed()
+    };
+    let large = |_: SnapshotFile| {
+        std::future::ready(Err::<Arc<Vec<u8>>, _>(integrity_err(
+            "unexpected large file",
+        )))
+        .boxed()
+    };
+    let (a, b) = tokio::join!(
+        first.hydrate_batches_with_body(&view, &files, 1, 1, fetch.clone(), large),
+        second.hydrate_batches_with_body(&view, &files, 1, 1, fetch, large)
+    );
+    assert!(a.unwrap().complete && b.unwrap().complete);
+    assert_eq!(counter.synced_cas_objects().len(), 1);
+    assert!(first.is_complete().unwrap() && second.is_complete().unwrap());
+}
+
+#[tokio::test]
+async fn bad_late_response_cannot_claim_a_siblings_valid_object() {
+    let temp = tempfile::tempdir().unwrap();
+    let first = DurableStore::open(temp.path().join("first")).unwrap();
+    let second =
+        DurableStore::open_with_content(temp.path().join("second"), first.content_dir()).unwrap();
+    let (view, mut files, raw) = fixture();
+    files.truncate(1);
+    let error = second
+        .hydrate_with(&view, &files, |_| async {
+            hydrate(&first, &view, &files, raw.clone()).await?;
+            Ok(vec![0xff; files[0].size as usize])
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, SnapshotErrorCode::DigestMismatch);
+    assert!(first.is_complete().unwrap());
+    assert!(!second.is_complete().unwrap());
+    assert!(second.read_journal().unwrap().is_empty());
+    assert_eq!(
+        hydrate(&second, &view, &files, raw).await.unwrap().fetched,
+        0
+    );
+}
+
 #[tokio::test]
 async fn one_batch_syncs_every_object_then_one_directory_before_journal() {
     let temp = tempfile::tempdir().unwrap();

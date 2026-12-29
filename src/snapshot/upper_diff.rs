@@ -368,6 +368,65 @@ mod unix {
         pub meters: DiffMeters,
         root: File,
         root_path: PathBuf,
+        #[cfg(target_os = "linux")]
+        changes: ChangeWatch,
+    }
+
+    // A same-size write can leave mtime and ctime unchanged within one
+    // filesystem clock tick. Keep metadata checks, and also observe writes
+    // while lower metadata is fetched. Watch directories before enumeration
+    // to keep watch usage proportional to directories, not file count.
+    #[cfg(target_os = "linux")]
+    struct ChangeWatch(File);
+
+    #[cfg(target_os = "linux")]
+    impl ChangeWatch {
+        fn new() -> Result<Self, SnapshotError> {
+            // SAFETY: a successful fd is transferred immediately to File.
+            let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+            if fd < 0 {
+                return Err(io(std::io::Error::last_os_error()));
+            }
+            Ok(Self(unsafe { File::from_raw_fd(fd) }))
+        }
+
+        fn watch(&self, node: &File) -> Result<(), SnapshotError> {
+            // Resolve the held descriptor, never walk a second path that a
+            // concurrent writer could redirect. The temporary watch set dies
+            // with this scan. Failure to install a watch cannot certify clean.
+            let fd_path = CString::new(format!("/proc/self/fd/{}", node.as_raw_fd())).unwrap();
+            let mask = libc::IN_MODIFY
+                | libc::IN_ATTRIB
+                | libc::IN_MOVE
+                | libc::IN_MOVE_SELF
+                | libc::IN_CREATE
+                | libc::IN_DELETE
+                | libc::IN_DELETE_SELF;
+            // SAFETY: both descriptors and the NUL-terminated path are live.
+            if unsafe { libc::inotify_add_watch(self.0.as_raw_fd(), fd_path.as_ptr(), mask) } < 0 {
+                return Err(io(std::io::Error::last_os_error()));
+            }
+            Ok(())
+        }
+
+        fn verify(&self) -> Result<(), SnapshotError> {
+            let mut event = libc::pollfd {
+                fd: self.0.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: poll receives one live pollfd and never blocks.
+            let ready = unsafe { libc::poll(&mut event, 1, 0) };
+            if ready < 0 {
+                return Err(io(std::io::Error::last_os_error()));
+            }
+            // A dropped watch, queue overflow or I/O error also invalidates
+            // the observation. No event has to be parsed or trusted.
+            if ready != 0 {
+                return Err(unknown("upper changed while comparing the snapshot"));
+            }
+            Ok(())
+        }
     }
 
     fn io(error: std::io::Error) -> SnapshotError {
@@ -595,16 +654,22 @@ mod unix {
         parent: &File,
         name: &str,
         before: Fingerprint,
-        meters: &mut DiffMeters,
+        scanned: &mut Scanned,
         limits: DiffLimits,
     ) -> Result<UpperNodeIdentity, SnapshotError> {
         let size = u64::try_from(before.size).map_err(|_| unknown("negative upper file size"))?;
-        consume_bytes(meters, size, limits)?;
+        consume_bytes(&mut scanned.meters, size, limits)?;
         let mut file = open_at(parent, OsStr::new(name), false)?;
         if stat_fd(&file)? != before {
             return Err(unknown("upper file replaced before hashing"));
         }
-        no_xattrs(&file, meters)?;
+        // A write through an alias outside this directory is not a parent
+        // event. Pin the file itself for multiply-linked regular files.
+        #[cfg(target_os = "linux")]
+        if before.nlink > 1 {
+            scanned.changes.watch(&file)?;
+        }
+        no_xattrs(&file, &mut scanned.meters)?;
         let mut context = Context::new(&SHA256);
         let mut buffer = [0u8; BUFFER_BYTES];
         let mut read = 0u64;
@@ -683,6 +748,8 @@ mod unix {
         if depth > limits.max_depth {
             return Err(budget("upper directory depth budget exceeded"));
         }
+        #[cfg(target_os = "linux")]
+        scanned.changes.watch(directory)?;
         let before = stat_fd(directory)?;
         no_xattrs(directory, &mut scanned.meters)?;
         let children = names(
@@ -711,7 +778,7 @@ mod unix {
                     gid: fingerprint.gid,
                 }
             } else if kind == libc::S_IFREG as u32 {
-                regular(directory, &name, fingerprint, &mut scanned.meters, limits)?
+                regular(directory, &name, fingerprint, scanned, limits)?
             } else if kind == libc::S_IFLNK as u32 {
                 symlink(directory, &name, fingerprint, &mut scanned.meters, limits)?
             } else {
@@ -760,6 +827,8 @@ mod unix {
             meters: DiffMeters::default(),
             root: root.try_clone().map_err(io)?,
             root_path: path.to_owned(),
+            #[cfg(target_os = "linux")]
+            changes: ChangeWatch::new()?,
         };
         collect_directory(&root, "", 0, &mut scanned, limits)?;
         scanned.meters.upper_nodes = scanned.facts.len() as u64;
@@ -799,7 +868,10 @@ mod unix {
         if stat_fd(&open_root(&scanned.root_path)?)? != scanned.facts[""].fingerprint {
             return Err(unknown("upper root path replaced before final diff"));
         }
-        verify_directory(&scanned.root, "", scanned)
+        verify_directory(&scanned.root, "", scanned)?;
+        #[cfg(target_os = "linux")]
+        scanned.changes.verify()?;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -820,6 +892,38 @@ mod unix {
             std::os::unix::fs::symlink("/etc/passwd", &path).unwrap();
             assert!(verify(&scanned).is_err());
         }
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn write_event_catches_equal_stat_and_external_hardlink_alias() {
+            for alias in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let root = temp.path().canonicalize().unwrap().join("upper");
+                std::fs::create_dir(&root).unwrap();
+                let path = root.join("file");
+                std::fs::write(&path, b"old").unwrap();
+                let target = if alias {
+                    let other = temp.path().join("outside");
+                    std::fs::hard_link(&path, &other).unwrap();
+                    other
+                } else {
+                    path
+                };
+                let mut scanned = collect(&root, DiffLimits::default()).unwrap();
+                verify(&scanned).unwrap();
+                std::fs::write(&target, b"new").unwrap();
+                // Model timestamp aliasing even on nanosecond-resolution hosts.
+                let after = stat_at(&scanned.root, "file").unwrap();
+                let fact = scanned.facts.get_mut("file").unwrap();
+                fact.fingerprint.mtime = after.mtime;
+                fact.fingerprint.ctime = after.ctime;
+                assert_eq!(fact.fingerprint, after);
+                assert!(verify(&scanned).is_err());
+                let fresh = collect(&root, DiffLimits::default()).unwrap();
+                verify(&fresh).unwrap();
+                assert_eq!(fresh.meters.hash_bytes, 3);
+            }
+        }
+
         #[test]
         fn sparse_files_stop_at_byte_budget_before_body_read_and_symlink_root_is_rejected() {
             let temp = tempfile::tempdir().unwrap();

@@ -137,6 +137,14 @@ impl ProvenSnapshotFile {
     pub(crate) fn shared_file(&self) -> Arc<SnapshotFile> {
         self.file.clone()
     }
+    /// The path, kind, length and digest were already derived independently.
+    /// Share only storage for these exact fields, never the membership identity.
+    pub(super) fn reuse_equal_description(&mut self, candidate: Arc<SnapshotFile>) {
+        if self.file == candidate {
+            self.file = candidate;
+        }
+    }
+
     fn mint(reader: &SnapshotReader, file: SnapshotFile) -> Arc<Self> {
         Arc::new(Self {
             file: Arc::new(file),

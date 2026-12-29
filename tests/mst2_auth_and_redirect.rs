@@ -321,3 +321,49 @@ fn cli_rejects_require_auth_without_token_with_config_exit_code() {
         "unexpected stderr: {env_stderr}"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn checkout_commands_require_credentials_before_publishing() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("scorpio.toml");
+    std::fs::write(&config, "mst2_require_auth = true\n").unwrap();
+    let output = temp.path().join("receipt");
+    let cache = temp.path().join("images");
+    std::fs::create_dir(&cache).unwrap();
+    for args in [
+        vec![
+            "image",
+            "/project",
+            "--cache-dir",
+            cache.to_str().unwrap(),
+            "--nydus",
+            "/bin/false",
+        ],
+        vec![
+            "delta",
+            "/project",
+            "--from-view",
+            "base",
+            "--base-snapshot",
+            "snapshot",
+            "--view-id",
+            "target",
+            "--output",
+            output.to_str().unwrap(),
+        ],
+    ] {
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_scorpio"))
+            .env_clear()
+            .envs(std::env::vars_os().filter(|(k, _)| !k.to_string_lossy().starts_with("SCORPIO_")))
+            .arg("--config-path")
+            .arg(&config)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("SCORPIO_MST2_AUTH_TOKEN"));
+        assert!(!output.exists());
+        assert!(std::fs::read_dir(&cache).unwrap().next().is_none());
+    }
+}

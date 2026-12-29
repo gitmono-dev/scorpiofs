@@ -14,7 +14,7 @@ use super::{CreateWorkspace, DestroyWorkspace, WorkspaceError, WorkspaceService,
 impl IntoResponse for WorkspaceError {
     fn into_response(self) -> Response {
         let status = match self.code {
-            "WORKSPACE_NOT_FOUND" => StatusCode::NOT_FOUND,
+            "WORKSPACE_NOT_FOUND" | "VIEW_NOT_FOUND" => StatusCode::NOT_FOUND,
             "WORKSPACE_BUSY" => StatusCode::SERVICE_UNAVAILABLE,
             "WORKSPACE_DIRTY" | "WORKSPACE_NOT_READY" => StatusCode::CONFLICT,
             "INVALID_CONFIG" => StatusCode::BAD_REQUEST,

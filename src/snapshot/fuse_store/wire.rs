@@ -32,6 +32,11 @@ fn rejected(reason: &'static str) -> SnapshotError {
 }
 
 impl WireGate {
+    #[cfg(test)]
+    pub(in crate::snapshot) fn hold_all_for_test(&self) -> SemaphorePermit<'_> {
+        self.credits.try_acquire_many(self.limit).unwrap()
+    }
+
     pub(crate) fn local(bytes: usize) -> Self {
         Self::new(bytes, LOCAL_WAITERS)
     }

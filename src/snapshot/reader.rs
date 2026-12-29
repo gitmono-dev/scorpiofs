@@ -29,7 +29,7 @@ const PAGES_BATCH: usize = 64;
 /// Internal cache source. Bytes remain hints until the complete root proof.
 pub(crate) trait SnapshotPageSource {
     fn cached_page(&mut self, id: &str) -> Result<Option<Vec<u8>>, SnapshotError>;
-    fn received_page(&mut self, id: &str, bytes: &[u8]) -> Result<(), SnapshotError>;
+    fn received_pages(&mut self, pages: &[([u8; 32], Vec<u8>)]) -> Result<(), SnapshotError>;
 }
 
 struct NetworkPages;
@@ -37,7 +37,7 @@ impl SnapshotPageSource for NetworkPages {
     fn cached_page(&mut self, _: &str) -> Result<Option<Vec<u8>>, SnapshotError> {
         Ok(None)
     }
-    fn received_page(&mut self, _: &str, _: &[u8]) -> Result<(), SnapshotError> {
+    fn received_pages(&mut self, _: &[([u8; 32], Vec<u8>)]) -> Result<(), SnapshotError> {
         Ok(())
     }
 }
@@ -962,8 +962,8 @@ impl SnapshotReader {
                     }
                 }
             }
-            for (pid, bytes) in pages {
-                let id = format!("sha256:{}", crate::snapshot::frames::hex32(&pid));
+            for (pid, bytes) in &pages {
+                let id = format!("sha256:{}", crate::snapshot::frames::hex32(pid));
                 if !allowed.contains(&id) {
                     return Err(SnapshotError::new(
                         SnapshotErrorCode::DigestMismatch,
@@ -972,20 +972,18 @@ impl SnapshotReader {
                 }
                 // Re-hash the wire bytes ourselves: a (id, bytes) pair is a
                 // claim, not evidence.
-                if mst2_codec::metapage::page_id(&bytes) != pid {
+                if mst2_codec::metapage::page_id(bytes) != *pid {
                     return Err(SnapshotError::new(
                         SnapshotErrorCode::DigestMismatch,
                         format!("metadata/pages payload does not hash to {id}"),
                     ));
                 }
                 if let Some(budget) = budget.as_deref_mut() {
-                    budget.page(&id, &bytes)?;
+                    budget.page(&id, bytes)?;
                 }
-                let page = decode_page(&bytes)?;
+                let page = decode_page(bytes)?;
                 page_decodes += 1;
-                source.received_page(&id, &bytes)?;
-                decoded.insert(id.clone(), page);
-                page_bytes.insert(id, bytes);
+                decoded.insert(id, page);
             }
             // Proven completeness: every page the parent committed to must be
             // in the response — never silently enumerated as absent.
@@ -999,6 +997,17 @@ impl SnapshotReader {
                         ),
                     ));
                 }
+            }
+            // Only publish hints after checking the entire response. Witness
+            // chains can exceed the request count, so bound each write group.
+            for group in pages.chunks(PAGES_BATCH) {
+                source.received_pages(group)?;
+            }
+            for (pid, bytes) in pages {
+                page_bytes.insert(
+                    format!("sha256:{}", crate::snapshot::frames::hex32(&pid)),
+                    bytes,
+                );
             }
             for f in batch {
                 route_visits += 1;

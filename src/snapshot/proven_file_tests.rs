@@ -982,6 +982,17 @@ async fn same_deployment_changed_credential_or_epoch_cannot_consume_an_existing_
     )
     .await
     .unwrap();
+    for other in [&credential_reader, &changed_epoch] {
+        assert_eq!(
+            other
+                .changes_since(&server.reader)
+                .await
+                .err()
+                .unwrap()
+                .code,
+            SnapshotErrorCode::ScopeForbidden
+        );
+    }
     assert_eq!(
         changed_epoch
             .read_proven_content(&token, true)
@@ -991,6 +1002,119 @@ async fn same_deployment_changed_credential_or_epoch_cannot_consume_an_existing_
         SnapshotErrorCode::IntegrityError
     );
     assert_eq!(server.fixture.bodies.load(Ordering::SeqCst), 0);
+}
+
+fn generation_fixture(new: bool) -> Fixture {
+    let mut witnesses = BTreeMap::new();
+    let mut pages = BTreeMap::new();
+    let name = if new { "incoming" } else { "outgoing" };
+    let leaf = add_directory(
+        &format!("/{name}"),
+        &[Entry::file(
+            EntryKind::Regular,
+            b"lib.rs",
+            BODY.len() as u64,
+            hash(BODY),
+        )],
+        &mut witnesses,
+        &mut pages,
+    );
+    let kind = if new {
+        EntryKind::Executable
+    } else {
+        EntryKind::Regular
+    };
+    let root = add_directory(
+        "/",
+        &[
+            Entry::file(kind, b"build", BODY.len() as u64, hash(BODY)),
+            Entry::dir(name.as_bytes(), leaf),
+            // No witness for this equal root: any descent here is a bug.
+            Entry::dir(b"unavailable", [0x88; 32]),
+        ],
+        &mut witnesses,
+        &mut pages,
+    );
+    let mut result = Fixture::from_parts(root, witnesses, pages);
+    result.descriptor.namespace_view_id = [if new { 0x88 } else { 0x77 }; 32];
+    result
+}
+
+#[tokio::test]
+async fn delta_skips_only_equal_paths_and_recovers_no_partial_deletions_from_broken_proofs() {
+    let _serial = TEST_LOCK.lock().await;
+    type Versions = Arc<([Arc<Fixture>; 2], AtomicUsize)>;
+    async fn resolve_view(State(v): State<Versions>) -> Json<Value> {
+        resolve(State(v.0[v.1.load(Ordering::SeqCst)].clone())).await
+    }
+    async fn pages(
+        State(v): State<Versions>,
+        axum::extract::Path(sid): axum::extract::Path<String>,
+        body: Bytes,
+    ) -> Response {
+        let f =
+            v.0.iter()
+                .find(|f| id(&f.descriptor.snapshot_id().unwrap()) == sid)
+                .unwrap();
+        metadata(State(f.clone()), body).await
+    }
+    let fixture = Arc::new((
+        [
+            Arc::new(generation_fixture(false)),
+            Arc::new(generation_fixture(true)),
+        ],
+        AtomicUsize::new(0),
+    ));
+    let app = Router::new()
+        .route("/api/v2/snapshots/capabilities", get(capabilities))
+        .route("/api/v2/snapshots/resolve", post(resolve_view))
+        .route("/api/v2/snapshots/{sid}/metadata/pages", post(pages))
+        .with_state(fixture.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client =
+        super::super::Mst2Client::new(format!("http://{}", listener.local_addr().unwrap()));
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let base = SnapshotReader::resolve(client.clone(), "/project", 600)
+        .await
+        .unwrap();
+    let same = base.changes_since(&base).await.unwrap();
+    assert_eq!(same.meters.requests, 0);
+    assert_eq!(same.meters.skipped_subtrees, 1);
+    assert!(same.files.is_empty());
+    fixture.1.store(1, Ordering::SeqCst);
+    let next = SnapshotReader::resolve(client, "/project", 600)
+        .await
+        .unwrap();
+    for mode in 1..=5 {
+        fixture.0[1].mode.store(mode, Ordering::SeqCst);
+        assert!(
+            next.changes_since(&base).await.is_err(),
+            "accepted bad proof mode {mode}"
+        );
+    }
+    fixture.0[1].mode.store(0, Ordering::SeqCst);
+    let delta = next.changes_since(&base).await.unwrap();
+    assert_eq!(delta.meters.skipped_subtrees, 1);
+    assert_eq!(delta.meters.requests, 4);
+    assert_eq!(delta.files.len(), 3);
+    assert_eq!(delta.removed_dirs, ["outgoing"]);
+    assert_eq!(delta.added_dirs, ["incoming"]);
+    assert!(delta.files["outgoing/lib.rs"].after.is_none());
+    assert!(delta.files["incoming/lib.rs"].before.is_none());
+    assert_eq!(
+        delta.files["build"].before.as_ref().unwrap().fs_kind,
+        "regular"
+    );
+    assert_eq!(
+        delta.files["build"].after.as_ref().unwrap().file().fs_kind,
+        "executable"
+    );
+    for f in &fixture.0 {
+        assert_eq!(f.bodies.load(Ordering::SeqCst), 0);
+    }
+    task.abort();
 }
 
 #[tokio::test]
@@ -1147,9 +1271,28 @@ async fn actual_waiters_at_local_caller_limit_reject_before_a_second_metadata_re
     assert!(server.reader.prove_file("file000").await.is_ok());
 }
 
+#[test]
+fn process_initializer_admission_is_shared_across_distinct_reader_instances() {
+    // This test must hold every process permit. TEST_LOCK only serializes this
+    // module, so unrelated readers can otherwise reject one of the 16 leaders.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "snapshot::proven_file::tests::process_initializer_admission_child",
+        ])
+        .output()
+        .unwrap();
+    // A stale filter also exits successfully, with zero tests run.
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{output:?}"
+    );
+}
+
 #[tokio::test]
-async fn process_initializer_admission_is_shared_across_distinct_reader_instances() {
-    let _serial = TEST_LOCK.lock().await;
+#[ignore = "run in its own process by the process initializer admission test"]
+async fn process_initializer_admission_child() {
     let mut servers = Vec::new();
     let mut tasks = Vec::new();
     for _ in 0..4 {

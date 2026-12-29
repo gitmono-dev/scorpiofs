@@ -52,7 +52,7 @@ struct Budget {
 impl Budget {
     fn reserve(self: &Arc<Self>, bytes: usize) -> Option<Reservation> {
         self.owned
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |owned| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |owned| {
                 owned.checked_add(bytes).filter(|next| *next <= self.limit)
             })
             .ok()?;

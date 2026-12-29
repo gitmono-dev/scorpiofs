@@ -262,6 +262,21 @@ struct Fixture {
 }
 
 impl Fixture {
+    // Chunk 3 may reach the server before another request in the same
+    // four-chunk window. Keep polling hydration until all four have arrived.
+    async fn wait_for_blocked_window(&self) {
+        self.blocked.notified().await;
+        loop {
+            let arrived = self.chunk_arrived.notified();
+            tokio::pin!(arrived);
+            arrived.as_mut().enable();
+            if self.chunks.load(Ordering::SeqCst) >= 4 {
+                break;
+            }
+            arrived.await;
+        }
+    }
+
     fn new(size: u64, wrong_whole: bool) -> Self {
         let mut whole = Context::new(&SHA256);
         let mut chunk_hashes = Vec::new();
@@ -847,18 +862,7 @@ async fn parallel_stream_cancellation_removes_temp_releases_transaction_and_can_
         let mut hydrate = Box::pin(hydrate_parallel(&store, &reader, &closure, core));
         tokio::select! {
             result = &mut hydrate => panic!("{core} unexpectedly completed: {result:?}"),
-            _ = async {
-                fixture.blocked.notified().await;
-                loop {
-                    let arrived = fixture.chunk_arrived.notified();
-                    tokio::pin!(arrived);
-                    arrived.as_mut().enable();
-                    if fixture.chunks.load(Ordering::SeqCst) >= 4 {
-                        break;
-                    }
-                    arrived.await;
-                }
-            } => {}
+            _ = fixture.wait_for_blocked_window() => {}
             _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => panic!(
                 "{core} did not receive all four requests with chunk 3 blocked: {} arrived",
                 fixture.chunks.load(Ordering::SeqCst)
@@ -1096,7 +1100,7 @@ async fn cancellation_removes_unpublished_temp_and_releases_transaction() {
     let mut hydrate = Box::pin(store.hydrate_snapshot(&reader));
     tokio::select! {
         result = &mut hydrate => panic!("hydration unexpectedly completed: {result:?}"),
-        _ = fixture.blocked.notified() => {}
+        _ = fixture.wait_for_blocked_window() => {}
         _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => panic!("stream never reached late blocked chunk"),
     }
     assert_eq!(fixture.chunks.load(Ordering::SeqCst), 4);
