@@ -97,9 +97,11 @@ fn scope(
     process_running: usize,
 ) -> Arc<CasReadScope> {
     Arc::new(CasReadScope {
+        waiters: Semaphore::new(LOCAL_FUSE_WAITERS),
         outstanding: Arc::new(Semaphore::new(local_pending)),
         running: Arc::new(Semaphore::new(local_running)),
         process: Arc::new(ProcessAdmission {
+            waiters: Semaphore::new(PROCESS_FUSE_WAITERS),
             outstanding: Arc::new(Semaphore::new(process_pending)),
             running: Arc::new(Semaphore::new(process_running)),
         }),
@@ -528,6 +530,7 @@ async fn distinct_scopes_share_process_execution_and_cancel_only_the_waiting_sco
     let (_temp, store, digest, budget, size) = fixture();
     let first_scope = scope(2, 1, 3, 1);
     let second_scope = Arc::new(CasReadScope {
+        waiters: Semaphore::new(LOCAL_FUSE_WAITERS),
         outstanding: Arc::new(Semaphore::new(2)),
         running: Arc::new(Semaphore::new(1)),
         process: first_scope.process.clone(),
@@ -679,6 +682,151 @@ fn cancelled_spawned_pool_queue_holds_actual_count_and_reply_until_skipped_worke
         );
         assert_eq!(scope.process.running.available_permits(), 1);
     });
+}
+
+#[tokio::test]
+async fn fuse_waiters_are_bounded_and_cancellation_refunds_only_their_admission() {
+    for process_full in [false, true] {
+        let scope = scope(1, 1, 1, 1);
+        let budget = ContentBudget::new(ContentBudgetLimits::default());
+        let profile = ReadProfile::new();
+        let full = if process_full {
+            &scope.process.outstanding
+        } else {
+            &scope.outstanding
+        };
+        let held = full.try_acquire().unwrap();
+        let waiters = if process_full {
+            &scope.process.waiters
+        } else {
+            &scope.waiters
+        };
+        let capacity = waiters.available_permits();
+        let reserved = waiters.try_acquire_many((capacity - 1) as u32).unwrap();
+        let request = || {
+            scope.run_local_fuse(
+                LocalCasAccess::CallerEstablished,
+                ReplyAdmission::reserve(&budget).unwrap(),
+                REQUEST,
+                Some(profile.clone()),
+                || -> WorkResult<Owner> { panic!("unadmitted caller ran CAS work") },
+            )
+        };
+        let mut waiting = Box::pin(request());
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        assert_eq!(waiters.available_permits(), 0);
+        assert_eq!(scope.running.available_permits(), 1);
+        assert_eq!(scope.process.running.available_permits(), 1);
+        assert_eq!(
+            scope.process.outstanding.available_permits(),
+            usize::from(!process_full)
+        );
+        let paid = budget.usage();
+        assert!(paid.output_bytes > 0);
+        assert_eq!(paid.construction_bytes, 0);
+        let rejected = request().await.err().unwrap();
+        assert_eq!(rejected.code, SnapshotErrorCode::LimitExceeded);
+        assert_eq!(budget.usage(), paid);
+        drop(waiting);
+        assert_eq!(budget.usage(), unused());
+        assert_eq!(waiters.available_permits(), 1);
+        assert_eq!(full.available_permits(), 0);
+        drop((reserved, held));
+        assert_eq!(scope.outstanding.available_permits(), 1);
+        assert_eq!(scope.process.outstanding.available_permits(), 1);
+        assert_eq!(scope.waiters.available_permits(), LOCAL_FUSE_WAITERS);
+        assert_eq!(
+            scope.process.waiters.available_permits(),
+            PROCESS_FUSE_WAITERS
+        );
+        let snapshot = profile.snapshot();
+        assert_eq!(snapshot.metric(Metric::WorkerAdmitted), 0);
+        assert_eq!(snapshot.metric(Metric::WorkerRejected), 1);
+        assert_eq!(snapshot.metric(Metric::WorkerBackingMiss), 0);
+    }
+}
+
+#[tokio::test]
+async fn fuse_admission_timeout_and_gate_closure_are_terminal_before_io() {
+    for close in [false, true] {
+        let scope = scope(1, 1, 1, 1);
+        let budget = ContentBudget::new(ContentBudgetLimits::default());
+        let held = scope.process.outstanding.try_acquire().unwrap();
+        let mut request = Box::pin(scope.run_admitted(
+            AccessCheck::Online(|| Ok(())),
+            ReplyAdmission::reserve(&budget).unwrap(),
+            REQUEST,
+            None,
+            Some(Duration::from_millis(5)),
+            || -> WorkResult<Owner> { panic!("unadmitted caller ran CAS work") },
+        ));
+        assert!(futures::poll!(request.as_mut()).is_pending());
+        assert_eq!(scope.outstanding.available_permits(), 0);
+        if close {
+            scope.process.outstanding.close();
+        }
+        let error = request.await.err().unwrap();
+        assert_eq!(
+            error.code,
+            if close {
+                SnapshotErrorCode::Internal
+            } else {
+                SnapshotErrorCode::LimitExceeded
+            }
+        );
+        assert_eq!(budget.usage(), unused());
+        assert_eq!(scope.outstanding.available_permits(), 1);
+        assert_eq!(scope.waiters.available_permits(), LOCAL_FUSE_WAITERS);
+        assert_eq!(
+            scope.process.waiters.available_permits(),
+            PROCESS_FUSE_WAITERS
+        );
+        drop(held);
+    }
+}
+
+#[tokio::test]
+async fn fuse_admission_is_fifo_and_rechecks_the_lease_after_a_wait() {
+    let scope = scope(1, 1, 1, 1);
+    let budget = ContentBudget::new(ContentBudgetLimits::default());
+    let held = scope.outstanding.try_acquire().unwrap();
+    let expired = Arc::new(AtomicBool::new(false));
+    let check = expired.clone();
+    let mut first = Box::pin(scope.run_admitted(
+        AccessCheck::Online(move || {
+            assert!(check.load(Ordering::Acquire));
+            Err(SnapshotError::new(
+                SnapshotErrorCode::LeaseExpired,
+                "expired while queued",
+            ))
+        }),
+        ReplyAdmission::reserve(&budget).unwrap(),
+        REQUEST,
+        None,
+        Some(FUSE_ADMISSION_TIMEOUT),
+        || -> WorkResult<Owner> { panic!("expired caller ran CAS work") },
+    ));
+    let mut next = Box::pin(scope.run_local_fuse(
+        LocalCasAccess::CallerEstablished,
+        ReplyAdmission::reserve(&budget).unwrap(),
+        REQUEST,
+        None,
+        || WorkResult::<Owner>::local(Ok(None), None),
+    ));
+    assert!(futures::poll!(first.as_mut()).is_pending());
+    assert!(futures::poll!(next.as_mut()).is_pending());
+    assert_eq!(scope.process.outstanding.available_permits(), 1);
+    expired.store(true, Ordering::Release);
+    drop(held);
+    assert!(futures::poll!(next.as_mut()).is_pending());
+    assert_eq!(
+        first.await.err().unwrap().code,
+        SnapshotErrorCode::LeaseExpired
+    );
+    assert!(next.await.unwrap().result.unwrap().is_none());
+    assert_eq!(budget.usage(), unused());
+    assert_eq!(scope.outstanding.available_permits(), 1);
+    assert_eq!(scope.process.outstanding.available_permits(), 1);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1007,7 +1155,7 @@ async fn profiled_detached_and_pending_jobs_keep_actual_work_and_payload_ownersh
     let admission = ReplyAdmission::reserve(&budget).unwrap();
     let task = tokio::spawn(async move {
         working
-            .run_local_profiled(
+            .run_local_fuse(
                 LocalCasAccess::CallerEstablished,
                 admission,
                 REQUEST,
@@ -1024,7 +1172,7 @@ async fn profiled_detached_and_pending_jobs_keep_actual_work_and_payload_ownersh
     let pending_admission = ReplyAdmission::reserve(&budget).unwrap();
     let pending = tokio::spawn(async move {
         waiting
-            .run_local_profiled(
+            .run_local_fuse(
                 LocalCasAccess::CallerEstablished,
                 pending_admission,
                 REQUEST,

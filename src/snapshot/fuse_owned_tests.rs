@@ -50,6 +50,9 @@ static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 #[cfg(target_os = "linux")]
 #[path = "fuse_layer_tests.rs"]
 mod layer_tests;
+#[cfg(target_os = "linux")]
+#[path = "fuse_mount_burst_tests.rs"]
+mod mount_burst_tests;
 const INSTANCE: &str = "11111111-2222-4333-8444-555555555565";
 fn hash(bytes: &[u8]) -> [u8; 32] {
     ring::digest::digest(&ring::digest::SHA256, bytes)
@@ -677,6 +680,42 @@ async fn shared_object_window_advances_under_pressure_and_pays_each_reply() {
 }
 
 #[tokio::test]
+async fn shared_hits_bypass_wire_admission_but_cold_reads_must_pay() {
+    let _serial = TEST_LOCK.lock().await;
+    let server = Server::start(Fixture::new(false, true), 8 * 1024 * 1024).await;
+    let reader = &server.reader;
+    let view = SharedObjects::with_test_budget(ContentBudget::new(
+        ContentBudgetLimits::new(256 * 1024, 1024).unwrap(),
+    ));
+    let [hot, cold] = ["file000", "file001"].map(|name| {
+        let body = &server.fixture.bodies[name];
+        ContentKey::new(&id(&hash(body)), body.len() as u64).unwrap()
+    });
+    let cached = reader.prove_file("file000").await.unwrap();
+    let missing = reader.prove_file("file001").await.unwrap();
+    drop(view.fetch(hot, reader, &cached).await.unwrap());
+
+    let held = reader.content_scope.wire_gate().hold_all_for_test();
+    let hit = view.fetch(hot, reader, &cached).await.unwrap();
+    assert_eq!(hit.as_bytes(), server.fixture.bodies["file000"]);
+    // The leader waits for wire capacity while holding the shard. Its peer
+    // times out on that lock and must also acquire capacity before fetching.
+    let (leader, fallback) = tokio::join!(
+        view.fetch(cold, reader, &missing),
+        view.fetch(cold, reader, &missing),
+    );
+    for blocked in [leader, fallback] {
+        assert!(matches!(blocked, Err(e) if e.code == SnapshotErrorCode::LimitExceeded));
+    }
+    assert_eq!(server.fixture.requests.load(Ordering::SeqCst), 1);
+
+    drop(held);
+    let retry = view.fetch(cold, reader, &missing).await.unwrap();
+    assert_eq!(retry.as_bytes(), server.fixture.bodies["file001"]);
+    assert_eq!(server.fixture.requests.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn shared_window_rejects_bad_wire_and_does_not_retain_failed_copies() {
     let _serial = TEST_LOCK.lock().await;
     let server = Server::start(Fixture::new(false, true), 8 * 1024 * 1024).await;
@@ -1053,7 +1092,7 @@ async fn profiled_canonical_store_cache_still_proves_aliases_and_rejects_revoked
     assert_eq!(warm.metric(Metric::OwnerCacheHit), 1);
     assert_eq!(warm.phases[Phase::MembershipAndLease as usize].calls, 2);
     assert_eq!(warm.phases[Phase::CacheGet as usize].calls, 2);
-    assert_eq!(warm.phases[Phase::CacheInsert as usize].calls, 2);
+    assert_eq!(warm.phases[Phase::CacheInsert as usize].calls, 1);
     assert!(warm.phases[Phase::ValidateProvenFile as usize].calls >= 3);
     assert_eq!(server.fixture.requests.load(Ordering::SeqCst), 0);
     tokio::time::timeout(Duration::from_secs(6), async {
@@ -1980,6 +2019,73 @@ async fn failed_body_and_end_do_not_cache_or_retry_through_a_legacy_api() {
     }
     server.fixture.mode.store(0, Ordering::SeqCst);
     assert_eq!(read(&fs, "file000", 0, 1).await.data.as_ref(), [0]);
+}
+
+// One small custom construction scope admits a single HTTP read. While
+// another caller is queued it must hold only its paid reply, and a local
+// hit must still progress without consuming any wire admission.
+#[tokio::test]
+async fn stored_wire_wait_cancellation_does_not_hold_payload_or_block_local_hits() {
+    let _serial = TEST_LOCK.lock().await;
+    let mut server = Server::start(Fixture::new(false, true), 8 * 1024 * 1024).await;
+    server.reader = server
+        .reader
+        .clone()
+        .with_content_limits(ContentBudgetLimits::new(8 * 1024 * 1024, 256 * 1024).unwrap());
+    let (_temp, store, view) = server.stored_view().await;
+    let profile = ReadProfile::new();
+    let view = Arc::new(view.with_read_profile(Some(profile.clone())));
+    let a = inode(&view, "file000").await;
+    let b = inode(&view, "file001").await;
+    let c = inode(&view, "file002").await;
+    let local = &server.fixture.bodies["file002"];
+    std::fs::write(store.content_dir().join(hex::encode(hash(local))), local).unwrap();
+    let launch = |file| {
+        let view = view.clone();
+        tokio::spawn(async move { view.read(Request::default(), file, file, 8188, 1024).await })
+    };
+    server.fixture.mode.store(4, Ordering::SeqCst);
+    let held = launch(a);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while server.fixture.requests.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let before = server.reader.content_usage();
+    let queued = launch(b);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while profile.snapshot().metric(Metric::WorkerBackingMiss) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::task::yield_now().await;
+    assert!(!queued.is_finished());
+    assert_eq!(
+        server.reader.content_usage().output_bytes,
+        before.output_bytes + 1024
+    );
+    queued.abort();
+    assert!(queued.await.unwrap_err().is_cancelled());
+    assert_eq!(server.reader.content_usage(), before);
+    let hit = tokio::time::timeout(Duration::from_secs(1), launch(c))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(hit.data.as_ref(), [2; 4]);
+    assert_eq!(server.fixture.requests.load(Ordering::SeqCst), 1);
+    server.fixture.release.add_permits(1);
+    assert_eq!(held.await.unwrap().unwrap().data.as_ref(), [0; 4]);
+    server.fixture.mode.store(0, Ordering::SeqCst);
+    assert_eq!(launch(b).await.unwrap().unwrap().data.as_ref(), [1; 4]);
+    assert_eq!(server.fixture.requests.load(Ordering::SeqCst), 2);
+    drop((hit, view));
+    idle(&server.reader).await;
+    assert_eq!(server.reader.content_usage().output_bytes, 0);
 }
 
 #[tokio::test]

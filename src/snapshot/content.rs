@@ -89,6 +89,7 @@ pub(crate) struct ContentBudget {
     construction: Arc<Semaphore>,
     limits: ContentBudgetLimits,
     cas_workers: OnceLock<Arc<super::cas_worker::CasReadScope>>,
+    wire_gate: OnceLock<super::fuse_store::WireGate>,
 }
 
 #[derive(Clone, Copy)]
@@ -104,6 +105,7 @@ impl ContentBudget {
             construction: Arc::new(Semaphore::new(limits.construction_bytes / CREDIT)),
             limits,
             cas_workers: OnceLock::new(),
+            wire_gate: OnceLock::new(),
         })
     }
 
@@ -111,6 +113,11 @@ impl ContentBudget {
         self.cas_workers
             .get_or_init(super::cas_worker::CasReadScope::new)
             .clone()
+    }
+
+    pub(crate) fn wire_gate(&self) -> &super::fuse_store::WireGate {
+        self.wire_gate
+            .get_or_init(|| super::fuse_store::WireGate::local(self.limits.construction_bytes))
     }
 
     pub(crate) fn usage(&self) -> ContentBudgetUsage {

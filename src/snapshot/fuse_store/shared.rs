@@ -10,7 +10,7 @@ use std::{
 
 use tokio::sync::Mutex as AsyncMutex;
 
-use super::{facts::Facts, page_hints::PageHints, ContentKey};
+use super::{facts::Facts, fetch_wire, page_hints::PageHints, ContentKey};
 use crate::snapshot::{
     content::{BudgetClass, ContentBudget, Reservation},
     ContentBudgetLimits, ProvenSnapshotFile, ScopeCache, SnapshotError, SnapshotReader,
@@ -139,6 +139,7 @@ impl SharedObjects {
     /// Called only after this mount's own path validation and a true local
     /// CAS miss. A bounded wait collapses concurrent fetches. Cancellation
     /// unlocks the shard, and no failed request installs an entry.
+    /// Only actual misses (including lock timeouts) need wire admission.
     pub(crate) async fn fetch(
         &self,
         key: ContentKey,
@@ -149,7 +150,7 @@ impl SharedObjects {
         reader.client().validate_path(&proven.file().rel_path)?;
         let shard = &self.shards[usize::from(key.digest[0])];
         let Ok(mut guard) = tokio::time::timeout(Duration::from_secs(1), shard.lock()).await else {
-            return reader.read_proven_content(proven, true).await;
+            return fetch_wire(reader, proven, true).await;
         };
         if let Some((_, body)) = guard
             .as_ref()
@@ -160,7 +161,7 @@ impl SharedObjects {
             proven.validate(reader).await?;
             return body.copy_to_budget(&reader.content_scope);
         }
-        let body = reader.read_proven_content(proven, true).await?;
+        let body = fetch_wire(reader, proven, true).await?;
         proven.validate(reader).await?;
         if body.matches_integrity(&key.digest, key.size) {
             if guard.is_none() {

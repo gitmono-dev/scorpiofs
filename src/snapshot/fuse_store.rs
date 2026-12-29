@@ -4,9 +4,12 @@
 mod facts;
 mod page_hints;
 mod shared;
+mod wire;
+
 use std::{mem::size_of, sync::Arc};
 
 pub(crate) use shared::SharedObjects;
+pub(crate) use wire::{fetch_wire, WireGate};
 
 use super::{
     cas_content::VerifiedCasContent,

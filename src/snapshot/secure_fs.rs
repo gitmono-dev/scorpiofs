@@ -11,7 +11,7 @@
 use std::fs::OpenOptions;
 #[cfg(unix)]
 use std::{
-    ffi::{CString, OsStr},
+    ffi::{CStr, CString, OsStr},
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::ffi::OsStrExt,
@@ -166,6 +166,21 @@ fn open_anchored(path: &Path, flags: libc::c_int) -> io::Result<File> {
     }
 
     let name = CString::new(name.as_bytes()).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let file = open_file_at(&parent, &name, flags);
+    // On macOS, racing openat(O_CREAT) calls can return ENOENT to the
+    // loser even though the winner created the lock. Open only the existing
+    // file, once, under the same directory descriptor and no-follow policy.
+    if cfg!(target_os = "macos")
+        && flags == (libc::O_RDWR | libc::O_CREAT)
+        && matches!(&file, Err(error) if error.kind() == io::ErrorKind::NotFound)
+    {
+        return open_file_at(&parent, &name, libc::O_RDWR);
+    }
+    file
+}
+
+#[cfg(unix)]
+fn open_file_at(parent: &File, name: &CStr, flags: libc::c_int) -> io::Result<File> {
     let fd = unsafe {
         libc::openat(
             parent.as_raw_fd(),

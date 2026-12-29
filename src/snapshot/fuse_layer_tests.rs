@@ -90,7 +90,12 @@ fn assert_private_storage_released(root: &std::path::Path) {
 }
 
 async fn overlay(server: &Server) -> (Arc<Mst2Fuse>, OverlayFs, tempfile::TempDir, PathBuf) {
-    let lower = Arc::new(server.view(false).await);
+    stack_overlay(Arc::new(server.view(false).await)).await
+}
+
+async fn stack_overlay(
+    lower: Arc<Mst2Fuse>,
+) -> (Arc<Mst2Fuse>, OverlayFs, tempfile::TempDir, PathBuf) {
     let temp = tempfile::tempdir().unwrap();
     let upper_path = temp.path().join("upper");
     std::fs::create_dir(&upper_path).unwrap();
@@ -115,6 +120,162 @@ async fn overlay(server: &Server) -> (Arc<Mst2Fuse>, OverlayFs, tempfile::TempDi
     .unwrap();
     overlay.init(request()).await.unwrap();
     (lower, overlay, temp, upper_path)
+}
+
+#[path = "fuse_missing_burst_tests.rs"]
+mod missing_burst_tests;
+
+fn burst_fixture() -> Fixture {
+    let mut fixture = Fixture::new(false, true);
+    let mut entries = Vec::new();
+    fixture.bodies.clear();
+    for index in 0..96u8 {
+        let name = format!("input{index:03}");
+        let body = vec![index; 8192];
+        entries.push(Entry::file(
+            EntryKind::Regular,
+            name.as_bytes(),
+            body.len() as u64,
+            hash(&body),
+        ));
+        fixture.bodies.insert(name, body);
+    }
+    fixture.page = Page::build(&entries).unwrap();
+    fixture.descriptor.metadata_root = page_id(&fixture.page);
+    fixture
+}
+
+// Hold the only blocking thread until the whole burst has reached the
+// lower. This makes saturation deterministic even on a warm kernel cache.
+#[test]
+fn overlay_cold_cas_burst_drains_without_eio_or_wire_fallback() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(cold_cas_burst());
+}
+
+async fn cold_cas_burst() {
+    use crate::util::fenced_fs::FencedFilesystem;
+
+    let _serial = TEST_LOCK.lock().await;
+    let fixture = burst_fixture();
+    let server = Server::start(fixture, 8 * 1024 * 1024).await;
+    let (_store_root, store, lower) = server.stored_view().await;
+    let profile = ReadProfile::new();
+    let lower = Arc::new(lower.with_read_profile(Some(profile.clone())));
+    let (lower, overlay, _root, upper) = stack_overlay(lower).await;
+    let fs = FencedFilesystem::with_read_profile(overlay, Some(profile.clone()));
+    let req = request();
+    let mut handles = Vec::new();
+    for (name, body) in &server.fixture.bodies {
+        std::fs::write(store.content_dir().join(hex::encode(hash(body))), body).unwrap();
+        let inode = fs
+            .lookup(req, ROOT_INODE, OsStr::new(name))
+            .await
+            .unwrap()
+            .attr
+            .ino;
+        let opened = fs.open(req, inode, libc::O_RDONLY as u32).await.unwrap();
+        handles.push((inode, opened.fh));
+    }
+    let (release, blocked) = std::sync::mpsc::channel::<()>();
+    let blocker = tokio::task::spawn_blocking(move || {
+        // Sender drop also releases this thread on an assertion failure.
+        let _ = blocked.recv();
+    });
+    let mut burst = Box::pin(tokio::task::unconstrained(futures::future::join_all(
+        handles
+            .iter()
+            .map(|&(inode, fh)| fs.read(req, inode, fh, 0, 8192)),
+    )));
+    assert!(futures::poll!(burst.as_mut()).is_pending());
+    let busy = profile.snapshot();
+    drop(release);
+    blocker.await.unwrap();
+    let replies = tokio::time::timeout(Duration::from_secs(5), burst)
+        .await
+        .unwrap();
+    let done = profile.snapshot();
+    assert_eq!(busy.metric(Metric::OwnerCacheMiss), handles.len() as u64);
+    assert!(busy.workers_active <= 16);
+    assert_eq!(done.metric(Metric::WorkerRejected), 0);
+    assert_eq!(done.workers_active, 0);
+    assert_eq!(done.metric(Metric::WorkerBackingHit), handles.len() as u64);
+    assert_eq!(done.metric(Metric::ReplyPayloadCopyBytes), 0);
+    assert_eq!(server.fixture.requests.load(Ordering::SeqCst), 0);
+    for ((inode, fh), (reply, expected)) in handles
+        .into_iter()
+        .zip(replies.into_iter().zip(server.fixture.bodies.values()))
+    {
+        assert_eq!(reply.unwrap().data.as_ref(), expected);
+        fs.release(req, inode, fh, 0, 0, false).await.unwrap();
+    }
+    assert_eq!(std::fs::read_dir(upper).unwrap().count(), 0);
+    let gone = Arc::downgrade(&lower);
+    drop((fs, lower));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while gone.strong_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(server.reader.content_usage().output_bytes, 0);
+    assert_eq!(server.reader.content_usage().construction_bytes, 0);
+}
+
+#[tokio::test]
+async fn overlay_warm_cas_hits_skip_reinsertion() {
+    let _serial = TEST_LOCK.lock().await;
+    let server = Server::start(Fixture::new(false, true), 8 * 1024 * 1024).await;
+    let (_root, store, lower) = server.stored_view().await;
+    let profile = ReadProfile::new();
+    let lower = Arc::new(lower.with_read_profile(Some(profile.clone())));
+    let (lower, overlay, _temp, _) = stack_overlay(lower).await;
+    let req = request();
+    let mut handles = Vec::new();
+    for index in 0..17u8 {
+        let name = format!("file{index:03}");
+        let body = &server.fixture.bodies[&name];
+        std::fs::write(store.content_dir().join(hex::encode(hash(body))), body).unwrap();
+        let inode = overlay
+            .lookup(req, ROOT_INODE, OsStr::new(&name))
+            .await
+            .unwrap()
+            .attr
+            .ino;
+        let file = overlay
+            .open(req, inode, libc::O_RDONLY as u32)
+            .await
+            .unwrap();
+        drop(overlay.read(req, inode, file.fh, 0, 1).await.unwrap());
+        handles.push((inode, file.fh, index));
+    }
+    let before = profile.snapshot();
+    for _ in 0..64 {
+        for &(inode, fh, index) in &handles {
+            let reply = overlay.read(req, inode, fh, 17, 31).await.unwrap();
+            assert_eq!(reply.data.as_ref(), &[index; 31]);
+        }
+    }
+    let after = profile.snapshot();
+    let delta = |metric| after.metric(metric) - before.metric(metric);
+    assert_eq!(delta(Metric::OwnerCacheHit), handles.len() as u64 * 64);
+    assert_eq!(delta(Metric::WorkerAdmitted), 0);
+    assert_eq!(
+        after.phases[Phase::CacheInsert as usize].calls,
+        before.phases[Phase::CacheInsert as usize].calls
+    );
+    assert_eq!(delta(Metric::CacheInsertProbes), 0);
+    assert_eq!(server.fixture.requests.load(Ordering::SeqCst), 0);
+    for (inode, fh, _) in handles {
+        overlay.release(req, inode, fh, 0, 0, false).await.unwrap();
+    }
+    close_overlay(overlay, lower).await;
+    assert_eq!(server.reader.content_usage().output_bytes, 0);
 }
 
 #[tokio::test]
