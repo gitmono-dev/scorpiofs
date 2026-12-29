@@ -40,7 +40,7 @@ use crate::{
             ContentEntry, OnlineContentEntry, OnlineFuseCache, OnlineRangeEntry, OwnedFuseCache,
             RangeEntry, ReplyAdmission, StoreRangeCache,
         },
-        fuse_store::{ContentKey, StoreContent, StoreSmallCache},
+        fuse_store::{fetch_wire, ContentKey, StoreContent, StoreSmallCache},
         online_file::OnlineSnapshotFile,
         proven_file::{ProvenDirectoryEntries, ProvenSnapshotDirectory},
         ContentBudgetLimits, FileMembershipError, MetadataProofLimits, OwnedChunkedFile,
@@ -1276,6 +1276,7 @@ impl Mst2Fuse {
             .ok_or_else(|| Errno::from(libc::EIO))?
             .get_profiled(key, self.read_profile.as_deref());
         drop(cache_timer);
+        let fill = cached.is_none().then_some(key);
         let (content, admission) = match cached {
             Some(content) => (content, admission),
             None => {
@@ -1290,7 +1291,7 @@ impl Mst2Fuse {
                 let work_profile = self.read_profile.clone();
                 let completion = scope
                     .workers
-                    .run_local_profiled(
+                    .run_local_fuse(
                         scope.access,
                         admission,
                         RequestMeters {
@@ -1327,13 +1328,34 @@ impl Mst2Fuse {
         {
             return Err(Errno::from(libc::EIO));
         }
+        self.reply_store_small(admission, content, start, stop, fill)
+    }
+
+    // Cache lookup already refreshed recency. Transfer that owner directly
+    // on a hit, without re-locking the mount, searching the LRU again or
+    // restoring an entry that a concurrent pressure sweep discarded.
+    fn reply_store_small(
+        &self,
+        admission: ReplyAdmission,
+        content: StoreContent,
+        start: usize,
+        stop: usize,
+        fill: Option<ContentKey>,
+    ) -> Result<ReplyData> {
+        let Some(key) = fill else {
+            let data = admission
+                .store_content(content, start, stop)
+                .map_err(io_err)?;
+            self.check_metadata_lease().map_err(io_err)?;
+            return Ok(ReplyData { data });
+        };
         let data = admission
             .store_content(content.clone(), start, stop)
             .map_err(io_err)?;
         let _insert_timer = phase(self.read_profile.as_ref(), Phase::CacheInsert);
-        self.state
-            .lock()
-            .unwrap()
+        let mut state = self.state.lock().unwrap();
+        self.check_metadata_lease().map_err(io_err)?;
+        state
             .store_small
             .as_mut()
             .ok_or_else(|| Errno::from(libc::EIO))?
@@ -1363,7 +1385,7 @@ impl Mst2Fuse {
         let work_profile = self.read_profile.clone();
         let completion = scope
             .workers
-            .run_local_profiled(
+            .run_local_fuse(
                 scope.access,
                 admission,
                 RequestMeters {
@@ -1493,7 +1515,7 @@ impl Mst2Fuse {
                         let budget = reader.content_scope.clone();
                         let work_profile = self.read_profile.clone();
                         let completion = workers
-                            .run_profiled(
+                            .run_fuse(
                                 reader.clone(),
                                 admission,
                                 RequestMeters {
@@ -1593,7 +1615,7 @@ impl Mst2Fuse {
                 let budget = reader.content_scope.clone();
                 let work_profile = self.read_profile.clone();
                 let completion = workers
-                    .run_profiled(
+                    .run_fuse(
                         reader.clone(),
                         admission,
                         RequestMeters {
@@ -1721,6 +1743,7 @@ impl Mst2Fuse {
             .ok_or_else(|| Errno::from(libc::EIO))?
             .get_profiled(key, self.read_profile.as_deref());
         drop(cache_timer);
+        let fill = cached.is_none().then_some(key);
         let (content, admission) = match cached {
             Some(content) => (content, admission),
             None => {
@@ -1735,7 +1758,7 @@ impl Mst2Fuse {
                 let work_profile = self.read_profile.clone();
                 let completion = self
                     .store_workers()?
-                    .run_profiled(
+                    .run_fuse(
                         reader.clone(),
                         admission,
                         RequestMeters {
@@ -1764,8 +1787,7 @@ impl Mst2Fuse {
                 let content = match local {
                     Some(content) => StoreContent::Cas(content),
                     None => StoreContent::Wire(
-                        reader
-                            .read_proven_content(&proven, reader.capabilities().features.objects)
+                        fetch_wire(reader, &proven, reader.capabilities().features.objects)
                             .await
                             .map_err(io_err)?,
                     ),
@@ -1780,19 +1802,7 @@ impl Mst2Fuse {
             return Err(Errno::from(libc::EIO));
         }
         self.validate_proven(&proven, reader).await?;
-        let data = admission
-            .store_content(content.clone(), start, stop)
-            .map_err(io_err)?;
-        let _insert_timer = phase(self.read_profile.as_ref(), Phase::CacheInsert);
-        let mut state = self.state.lock().unwrap();
-        reader.local_lease_status().map_err(io_err)?;
-        state
-            .store_small
-            .as_mut()
-            .ok_or_else(|| Errno::from(libc::EIO))?
-            .insert_profiled(key, content, self.read_profile.as_deref())
-            .map_err(io_err)?;
-        Ok(ReplyData { data })
+        self.reply_store_small(admission, content, start, stop, fill)
     }
 
     /// Every metadata-pages stored read uses actual fixed-root membership.
@@ -1842,7 +1852,7 @@ impl Mst2Fuse {
         // Only the primitive's safe-open NotFound permits wire fallback.
         let completion = self
             .store_workers()?
-            .run_profiled(
+            .run_fuse(
                 reader.clone(),
                 admission,
                 RequestMeters {
@@ -1977,8 +1987,7 @@ impl Mst2Fuse {
         if node.size <= crate::snapshot::OBJECT_CAP {
             let owner = match content {
                 Some(entry) => entry.content,
-                None => reader
-                    .read_proven_content(&proven, reader.capabilities().features.objects)
+                None => fetch_wire(reader, &proven, reader.capabilities().features.objects)
                     .await
                     .map_err(io_err)?,
             };
@@ -3195,6 +3204,7 @@ mod tests {
                 );
                 assert_eq!(snapshot.metric(Metric::OwnerCacheMiss), 1);
                 assert_eq!(snapshot.metric(Metric::OwnerCacheHit), 1);
+                assert_eq!(snapshot.phases[Phase::CacheInsert as usize].calls, 1);
                 assert_eq!(snapshot.metric(Metric::ReplyOwners), 2);
                 assert_eq!(
                     snapshot.metric(Metric::ReplyOwnerBytes),

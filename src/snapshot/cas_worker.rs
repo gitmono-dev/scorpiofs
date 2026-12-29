@@ -6,7 +6,7 @@ use std::{
         atomic::{AtomicU64, AtomicU8, Ordering},
         Arc, OnceLock,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
@@ -21,12 +21,20 @@ const LOCAL_OUTSTANDING: usize = 16;
 const LOCAL_RUNNING: usize = 2;
 const PROCESS_OUTSTANDING: usize = 64;
 const PROCESS_RUNNING: usize = 4;
+
+// A burst of foreground FUSE reads can exceed the CAS job caps. Only
+// already-budgeted reply owners may wait here, before any blocking task,
+// payload allocation or I/O. Limit waiters separately from actual jobs.
+const LOCAL_FUSE_WAITERS: usize = 256;
+const PROCESS_FUSE_WAITERS: usize = 1024;
+const FUSE_ADMISSION_TIMEOUT: Duration = Duration::from_secs(2);
 const PENDING: u8 = 0;
 const RUNNING: u8 = 1;
 const CANCELLED: u8 = 2;
 const FINISHED: u8 = 3;
 
 struct ProcessAdmission {
+    waiters: Semaphore,
     outstanding: Arc<Semaphore>,
     running: Arc<Semaphore>,
 }
@@ -36,6 +44,7 @@ fn process_admission() -> Arc<ProcessAdmission> {
     PROCESS
         .get_or_init(|| {
             Arc::new(ProcessAdmission {
+                waiters: Semaphore::new(PROCESS_FUSE_WAITERS),
                 outstanding: Arc::new(Semaphore::new(PROCESS_OUTSTANDING)),
                 running: Arc::new(Semaphore::new(PROCESS_RUNNING)),
             })
@@ -46,6 +55,7 @@ fn process_admission() -> Arc<ProcessAdmission> {
 /// Shared by reader clones and mounts using their same content budget. The
 /// process gate bounds this component's jobs, not every Tokio blocking task.
 pub(crate) struct CasReadScope {
+    waiters: Semaphore,
     outstanding: Arc<Semaphore>,
     running: Arc<Semaphore>,
     process: Arc<ProcessAdmission>,
@@ -111,9 +121,13 @@ pub(crate) struct RequestMeters {
     pub(crate) wanted: u64,
 }
 
+struct Outstanding {
+    _local: OwnedSemaphorePermit,
+    _process: OwnedSemaphorePermit,
+}
+
 struct JobPermits {
-    _local_outstanding: OwnedSemaphorePermit,
-    _process_outstanding: OwnedSemaphorePermit,
+    _outstanding: Outstanding,
     _local_running: OwnedSemaphorePermit,
     _process_running: OwnedSemaphorePermit,
 }
@@ -239,10 +253,59 @@ impl Drop for JobTrace {
 impl CasReadScope {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
+            waiters: Semaphore::new(LOCAL_FUSE_WAITERS),
             outstanding: Arc::new(Semaphore::new(LOCAL_OUTSTANDING)),
             running: Arc::new(Semaphore::new(LOCAL_RUNNING)),
             process: process_admission(),
         })
+    }
+
+    fn try_outstanding(&self) -> Result<Outstanding, TryAcquireError> {
+        Ok(Outstanding {
+            _local: self.outstanding.clone().try_acquire_owned()?,
+            _process: self.process.outstanding.clone().try_acquire_owned()?,
+        })
+    }
+
+    async fn admit(&self, max_wait: Option<Duration>) -> Result<Outstanding, SnapshotError> {
+        match self.try_outstanding() {
+            Ok(permits) => return Ok(permits),
+            Err(TryAcquireError::Closed) => return Err(closed()),
+            Err(TryAcquireError::NoPermits) => {}
+        }
+        let Some(max_wait) = max_wait else {
+            return Err(rejected("no_wait"));
+        };
+        // No unbounded semaphore queues. Also bound the callers from one
+        // scope so it cannot consume every process waiting slot. Always
+        // queue locally first, without holding a process job or execution
+        // permit. Timeout and cancellation drop both tickets and any
+        // partially acquired job permits, including Tokio FIFO registration.
+        let _local = self
+            .waiters
+            .try_acquire()
+            .map_err(|e| wait_error(e, "local_waiters"))?;
+        let _process = self
+            .process
+            .waiters
+            .try_acquire()
+            .map_err(|e| wait_error(e, "process_waiters"))?;
+        let started = Instant::now();
+        let permits = tokio::time::timeout(max_wait, async {
+            Ok::<_, tokio::sync::AcquireError>(Outstanding {
+                _local: self.outstanding.clone().acquire_owned().await?,
+                _process: self.process.outstanding.clone().acquire_owned().await?,
+            })
+        })
+        .await
+        .map_err(|_| rejected("timeout"))?
+        .map_err(|_| closed())?;
+        tracing::debug!(
+            target: "scorpiofs::workspace::performance",
+            admission_wait_us = started.elapsed().as_micros() as u64,
+            "local CAS admission waited"
+        );
+        Ok(permits)
     }
 
     #[cfg(test)]
@@ -253,8 +316,15 @@ impl CasReadScope {
         request: RequestMeters,
         work: impl FnOnce() -> WorkResult<T> + Send + 'static,
     ) -> Result<Completion<T>, SnapshotError> {
-        self.run_admitted(AccessCheck::Online(lease), admission, request, None, work)
-            .await
+        self.run_admitted(
+            AccessCheck::Online(lease),
+            admission,
+            request,
+            None,
+            None,
+            work,
+        )
+        .await
     }
 
     #[cfg(test)]
@@ -274,12 +344,13 @@ impl CasReadScope {
             admission,
             request,
             None,
+            None,
             work,
         )
         .await
     }
 
-    pub(crate) async fn run_profiled<T: Send + 'static>(
+    pub(crate) async fn run_fuse<T: Send + 'static>(
         &self,
         reader: SnapshotReader,
         admission: ReplyAdmission,
@@ -292,12 +363,13 @@ impl CasReadScope {
             admission,
             request,
             profile,
+            Some(FUSE_ADMISSION_TIMEOUT),
             work,
         )
         .await
     }
 
-    pub(crate) async fn run_local_profiled<T: Send + 'static>(
+    pub(crate) async fn run_local_fuse<T: Send + 'static>(
         &self,
         access: LocalCasAccess,
         admission: ReplyAdmission,
@@ -312,6 +384,7 @@ impl CasReadScope {
             admission,
             request,
             profile,
+            Some(FUSE_ADMISSION_TIMEOUT),
             work,
         )
         .await
@@ -323,14 +396,15 @@ impl CasReadScope {
         admission: ReplyAdmission,
         request: RequestMeters,
         profile: Option<Arc<ReadProfile>>,
+        max_wait: Option<Duration>,
         work: impl FnOnce() -> WorkResult<T> + Send + 'static,
     ) -> Result<Completion<T>, SnapshotError> {
-        let local_outstanding = try_admit(&self.outstanding).inspect_err(|_| {
-            if let Some(profile) = &profile {
-                profile.add(Metric::WorkerRejected, 1);
-            }
-        })?;
-        let process_outstanding = try_admit(&self.process.outstanding).inspect_err(|_| {
+        let enabled =
+            tracing::enabled!(target: "scorpiofs::workspace::performance", tracing::Level::DEBUG);
+        let timed = enabled || profile.is_some();
+        // Include any pre-admission delay in the observed queue time.
+        let queued = timed.then(Instant::now);
+        let outstanding = self.admit(max_wait).await.inspect_err(|_| {
             if let Some(profile) = &profile {
                 profile.add(Metric::WorkerRejected, 1);
             }
@@ -339,10 +413,6 @@ impl CasReadScope {
             profile.worker_enter();
         }
         let profile_work = ProfileWork(profile.clone());
-        let enabled =
-            tracing::enabled!(target: "scorpiofs::workspace::performance", tracing::Level::DEBUG);
-        let timed = enabled || profile.is_some();
-        let queued = timed.then(Instant::now);
         let state = Arc::new(AtomicU8::new(PENDING));
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -387,8 +457,7 @@ impl CasReadScope {
             return Err(error);
         }
         let permits = JobPermits {
-            _local_outstanding: local_outstanding,
-            _process_outstanding: process_outstanding,
+            _outstanding: outstanding,
             _local_running: local_running,
             _process_running: process_running,
         };
@@ -440,14 +509,22 @@ impl CasReadScope {
     }
 }
 
-fn try_admit(semaphore: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, SnapshotError> {
-    semaphore.clone().try_acquire_owned().map_err(|error| match error {
-        TryAcquireError::NoPermits => {
-            tracing::debug!(target: "scorpiofs::workspace::performance", "local CAS outstanding count rejected");
-            SnapshotError::new(SnapshotErrorCode::LimitExceeded, "local CAS outstanding count limit reached")
-        }
+fn wait_error(error: TryAcquireError, reason: &'static str) -> SnapshotError {
+    match error {
+        TryAcquireError::NoPermits => rejected(reason),
         TryAcquireError::Closed => closed(),
-    })
+    }
+}
+
+fn rejected(reason: &'static str) -> SnapshotError {
+    tracing::debug!(
+        target: "scorpiofs::workspace::performance",
+        reason, "local CAS outstanding count rejected"
+    );
+    SnapshotError::new(
+        SnapshotErrorCode::LimitExceeded,
+        "local CAS outstanding count limit reached",
+    )
 }
 
 fn closed() -> SnapshotError {
