@@ -83,7 +83,7 @@ path = "tests/qlean_installer.rs"
 required-features = ["qlean-ci"]
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-qlean = "0.3.2"
+qlean = "0.5.0"
 
 [package.metadata.docs.rs]
 all-features = true

@@ -2635,9 +2635,9 @@ dependencies = [
 
 [[package]]
 name = "qlean"
-version = "0.3.2"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc8372e07fd7c93a725f965d2e4c34fff715d76dae0c3dde616f99afc64c19eb"
+checksum = "2071626a5ba70d5d64d6b19aa6a1a2c8cedb5f88d9149ac56cfe8dbaac61c145"
 dependencies = [
  "anyhow",
  "console",
@@ -2647,6 +2647,7 @@ dependencies = [
  "hex",
  "indicatif",
  "kvm-ioctls",
+ "libc",
  "nanoid",
  "qapi",
  "rand 0.10.3",
